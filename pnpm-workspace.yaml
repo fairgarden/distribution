@@ -16,3 +16,8 @@ linkWorkspacePackages: true
 # Keep plain semver ranges in package.json: the range is what a published
 # module is installed by, and what a distribution reads to resolve versions.
 saveWorkspaceProtocol: false
+
+# pnpm waits a day before installing a new release. FairGarden's own
+# packages, published from their CI, install as soon as they are out.
+minimumReleaseAgeExclude:
+  - '@fairgarden/*'
