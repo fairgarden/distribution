@@ -16,3 +16,6 @@ linkWorkspacePackages: true
 # Keep plain semver ranges in package.json: the range is what a published
 # module is installed by, and what a distribution reads to resolve versions.
 saveWorkspaceProtocol: false
+
+minimumReleaseAgeExclude:
+  - '@fairgarden/docs@0.13.4'

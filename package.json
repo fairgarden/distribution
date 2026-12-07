@@ -45,23 +45,23 @@
     "dist": "node dist/cli.js"
   },
   "dependencies": {
-    "@babel/parser": "^7.29.9",
-    "@next/env": "^16.0.0",
-    "mdast-util-from-markdown": "^2.0.3",
-    "pg": "^8.23.0",
-    "semver": "^7.8.5"
+    "@babel/parser": "^8.1.5",
+    "@next/env": "^16.5.0",
+    "mdast-util-from-markdown": "^2.1.0",
+    "pg": "^8.23.1",
+    "semver": "^7.8.6"
   },
   "devDependencies": {
-    "@babel/types": "^8.0.6",
-    "@electric-sql/pglite": "^0.5.8",
-    "@electric-sql/pglite-socket": "^0.2.11",
-    "@types/node": "^26.6.2",
+    "@babel/types": "^8.1.5",
+    "@electric-sql/pglite": "^0.6.1",
+    "@electric-sql/pglite-socket": "^0.3.1",
+    "@types/node": "^26.6.11",
     "@types/pg": "^8.23.1",
-    "@types/semver": "^7.7.1",
-    "@typescript-eslint/eslint-plugin": "^8.70.0",
-    "@typescript-eslint/parser": "^8.70.0",
-    "eslint": "^9.39.5",
+    "@types/semver": "^7.8.0",
+    "@typescript-eslint/eslint-plugin": "^8.74.0",
+    "@typescript-eslint/parser": "^8.74.0",
+    "eslint": "^10.16.0",
     "typescript": "^6.0.3"
   },
-  "packageManager": "pnpm@10.28.0+sha512.05df71d1421f21399e053fde567cea34d446fa02c76571441bfc1c7956e98e363088982d940465fd34480d4d90a0668bc12362f8aa88000a64e83d0b0e47be48"
+  "packageManager": "pnpm@12.6.0+sha512.3ef68f951cb111ac204b4a5a16f0b2ddf0da56a96e0413e81d855d9f0b55ef926714709028e1cd00c405c2c5fb7b9e8ec4dc46777c805d0373c2f2ff00fd20ec"
 }
