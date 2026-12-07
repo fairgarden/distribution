@@ -17,5 +17,7 @@ linkWorkspacePackages: true
 # module is installed by, and what a distribution reads to resolve versions.
 saveWorkspaceProtocol: false
 
+# pnpm waits a day before installing a new release. FairGarden's own
+# packages, published from their CI, install as soon as they are out.
 minimumReleaseAgeExclude:
-  - '@fairgarden/docs@0.13.4'
+  - '@fairgarden/*'
