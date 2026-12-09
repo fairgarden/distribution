@@ -16,7 +16,10 @@ export interface VercelProject {
 }
 
 export interface VercelVariable {
-  /** Undefined for a sensitive variable, which cannot be read back. */
+  /**
+   * Undefined where the listing does not show it: a sensitive variable, which
+   * cannot be read back, and an encrypted one, which it lists still encrypted.
+   */
   value: string | undefined
   type: string
   /** When it was last set, which Vercel says even of a sensitive variable. */
@@ -57,6 +60,7 @@ export const listVariables = (target: VercelProject, environment: string): Map<s
       key: string
       value?: string
       type: string
+      decrypted?: boolean
       target?: string[] | string
       gitBranch?: string
       updatedAt?: number
@@ -68,7 +72,9 @@ export const listVariables = (target: VercelProject, environment: string): Map<s
     const targets = Array.isArray(variable.target) ? variable.target : [variable.target]
     if (variable.gitBranch || !targets.includes(environment)) continue
     found.set(variable.key, {
-      value: variable.value,
+      // What the CLI lists of an encrypted variable is the ciphertext: taken
+      // for its value, a slot pointer named no slot, and every secret looked unset.
+      value: variable.type === 'plain' || variable.decrypted === true ? variable.value : undefined,
       type: variable.type,
       updatedAt: variable.updatedAt ?? variable.createdAt ?? 0,
       targets: targets.filter((each): each is string => Boolean(each)),

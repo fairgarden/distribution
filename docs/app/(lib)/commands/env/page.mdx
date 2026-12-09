@@ -72,7 +72,7 @@ turns it off. It reads the environment files Next reads for a build, as
 [`migrate`](/commands/migrate) does.
 
 Without `--build`, it checks each deployment's Vercel project instead, through
-the CLI.
+the CLI, for production and previews both, or the one `--environment` names.
 
 ## Setting it up
 
@@ -94,8 +94,11 @@ Adds what each project is missing, and nothing it has:
 - A database is not made here: connect Neon to the project, which sets
   `DATABASE_URL`.
 
-`--environment preview` does the same for previews. Values go to the CLI on
-standard input, never as arguments any other process could read.
+It sets up production and previews, since a preview build is checked as
+production's is. Each has its own: a secret made for one is not the other's,
+and what it asks, it asks for each. `--environment` sets up the one it names.
+Values go to the CLI on standard input, never as arguments any other process
+could read.
 
 ## Rotating secrets
 
@@ -117,9 +120,10 @@ does not. In a monolith both apps read the one variable, so one redeploy does.
 Production is redeployed after each step — the deployment serving it now, so an
 instant rollback is kept, not undone.
 
-Which slot is in use is read from the pointer; where a team policy makes every
-variable sensitive (Team Settings → Security & Privacy), even that, it is the
-slot set most recently, which Vercel says of any variable. A secret set by hand
+Which slot is in use is the one set most recently, which Vercel says of any
+variable: the CLI lists the pointer encrypted, or — where a team policy makes
+every variable sensitive (Team Settings → Security & Privacy) — not at all, so
+it is never read. A secret set by hand
 as plain `NAME` is still accepted beside the slots the first rotation starts,
 and the next one removes it. Name variables to rotate only those, and the ones
 tied to them; a name that is not a rotated secret is an error, not a rotation

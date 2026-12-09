@@ -285,9 +285,10 @@ export interface Write {
 
 /**
  * The slot a rotated secret is using in a project, or undefined for one set by
- * hand, or not at all. The pointer says, where it can be read; a team policy
- * may have made it sensitive too, and then the slot set most recently is the
- * one — Vercel says when each was set, sensitive or not. With no pointer, no
+ * hand, or not at all. The pointer says, where it can be read; the CLI lists
+ * it encrypted, or not at all where a team policy made it sensitive, and then
+ * the slot set most recently is the one — Vercel says when each was set,
+ * sensitive or not. With no pointer, no
  * slot is in use, whatever is in one: a setup that stopped short of pointing
  * at it left a value nothing ever read.
  */

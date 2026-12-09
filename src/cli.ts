@@ -158,7 +158,7 @@ Options:
   --status             What has run and what is pending, changing nothing (migrate)
   --rollback           Roll back the latest migration, --steps N of them, or all after --to TAG (migrate)
   --steps <n>          How many to roll back (migrate --rollback)
-  --environment <env>  Vercel environment: production (default) or preview (env)
+  --environment <env>  Vercel environment, production or preview: check and setup do both by default, rotate production (env)
   --no-redeploy        Rotate without redeploying production (env rotate)
   --yes                Rotate without asking first (env rotate)
 `
@@ -1741,6 +1741,12 @@ const envCommand = async (args: Args): Promise<number> => {
   if (!['production', 'preview'].includes(environment)) {
     throw new Error(`--environment is production or preview, not ${environment}.`)
   }
+  // Every preview is checked as it builds too, so setting up — or checking —
+  // one environment unasked would leave the other's builds to fail.
+  const environments = args.environment ? [args.environment] : ['production', 'preview']
+  if (!['check', 'setup', 'rotate', 'workflow'].includes(action)) {
+    throw new Error(`env takes check, setup, rotate or workflow, not ${action}.`)
+  }
 
   // The build's own check: what this deployment is about to run with.
   if (action === 'check' && args.build) {
@@ -1786,58 +1792,73 @@ const envCommand = async (args: Args): Promise<number> => {
     return 0
   }
 
-  const remotes = await remotesOf(distribution, environment, {
-    project: (at) => prompt(`Which Vercel project deploys ${at}? `),
-    save: !args.dryRun,
-  })
+  // Asked once, however many environments are listed: a dry run does not save the answer.
+  const projects = new Map<string, string | undefined>()
+  const remotesIn = (environment: string) =>
+    remotesOf(distribution, environment, {
+      project: async (at) => {
+        if (!projects.has(at)) projects.set(at, await prompt(`Which Vercel project deploys ${at}? `))
+        return projects.get(at)
+      },
+      save: !args.dryRun,
+    })
 
   if (action === 'check') {
     let failed = false
-    for (const { remote, absent } of missingRemotely(remotes, environment)) {
-      if (absent.length === 0) {
-        process.stdout.write(`${remote.target.project} (${remote.at}) has everything ${environment} needs.\n`)
-        continue
+    for (const environment of environments) {
+      for (const { remote, absent } of missingRemotely(await remotesIn(environment), environment)) {
+        if (absent.length === 0) {
+          process.stdout.write(`${remote.target.project} (${remote.at}) has everything ${environment} needs.\n`)
+          continue
+        }
+        failed = true
+        process.stderr.write(`${describeMissing(remote.deployment, environment, absent)}\n\n`)
       }
-      failed = true
-      process.stderr.write(`${describeMissing(remote.deployment, environment, absent)}\n\n`)
     }
     return failed ? 1 : 0
   }
 
   if (action === 'setup') {
-    const plan = await planSetup(remotes, environment, {
-      ask: (requirement, remote) =>
-        prompt(
-          `${requirement.variable} for ${remote.target.project} — ${requirement.declaration.description}` +
-            (requirement.declaration.example ? ` (e.g. ${requirement.declaration.example})` : '') +
-            (requirement.declaration.sensitive ? ' (not shown as you type)' : '') +
-            '\n  ',
-          { hidden: Boolean(requirement.declaration.sensitive) }
-        ),
-    })
-    const width = pad(plan.notes.map((each) => each.variable))
-    for (const { remote, variable, source } of plan.notes) {
-      process.stdout.write(`${remote.target.project}  ${variable.padEnd(width)}  ${source}\n`)
+    let unresolved = false
+    for (const environment of environments) {
+      const plan = await planSetup(await remotesIn(environment), environment, {
+        ask: (requirement, remote) =>
+          prompt(
+            `${requirement.variable} for ${remote.target.project}, in ${environment} — ` +
+              requirement.declaration.description +
+              (requirement.declaration.example ? ` (e.g. ${requirement.declaration.example})` : '') +
+              (requirement.declaration.sensitive ? ' (not shown as you type)' : '') +
+              '\n  ',
+            { hidden: Boolean(requirement.declaration.sensitive) }
+          ),
+      })
+      if (plan.writes.length === 0 && plan.unresolved.length === 0) {
+        process.stdout.write(`Every project has what ${environment} needs.\n`)
+        continue
+      }
+      if (environments.length > 1) process.stdout.write(`In ${environment}:\n`)
+      const width = pad(plan.notes.map((each) => each.variable))
+      for (const { remote, variable, source } of plan.notes) {
+        process.stdout.write(`${remote.target.project}  ${variable.padEnd(width)}  ${source}\n`)
+      }
+      if (!args.dryRun && plan.writes.length > 0) {
+        applySetup(plan, environment)
+        process.stdout.write(
+          `Set ${plan.writes.length} variables in ${environment}, every secret sensitive. They apply from the next deployment.\n`
+        )
+      } else if (args.dryRun) {
+        process.stdout.write('Dry run: nothing set.\n')
+      }
+      for (const { remote, requirement, why } of plan.unresolved) {
+        process.stderr.write(`${remote.target.project}  ${requirement.variable} (${environment}): ${why}.\n`)
+      }
+      unresolved ||= plan.unresolved.length > 0
     }
-    if (plan.writes.length === 0 && plan.unresolved.length === 0) {
-      process.stdout.write(`Every project has what ${environment} needs.\n`)
-      return 0
-    }
-    if (!args.dryRun && plan.writes.length > 0) {
-      applySetup(plan, environment)
-      process.stdout.write(
-        `Set ${plan.writes.length} variables in ${environment}, every secret sensitive. They apply from the next deployment.\n`
-      )
-    } else if (args.dryRun) {
-      process.stdout.write('Dry run: nothing set.\n')
-    }
-    for (const { remote, requirement, why } of plan.unresolved) {
-      process.stderr.write(`${remote.target.project}  ${requirement.variable}: ${why}.\n`)
-    }
-    return plan.unresolved.length > 0 ? 1 : 0
+    return unresolved ? 1 : 0
   }
 
   if (action === 'rotate') {
+    const remotes = await remotesIn(environment)
     const phases = planRotation(remotes, variables)
     if (phases.length === 0) {
       process.stdout.write('Nothing to rotate: no rotated secret is set yet. `pnpm dist env setup` sets them.\n')
