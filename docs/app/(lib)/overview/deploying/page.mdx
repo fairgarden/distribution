@@ -59,6 +59,15 @@ Vercel CLI: one project for a monolith, one per app without one, with the
 secrets apps share set alike in each. `pnpm dist env rotate` rotates them with
 no downtime, and `pnpm dist env workflow` schedules it monthly.
 
+An app with a tenant segment (see `@fairgarden/indicators`) serves many sites
+from one deployment, each a tenant on a domain of its own. `FG_TENANT` deploys
+it for one instead — `FG_TENANT=example.org`, and every host serves that
+site — and is read while the app builds, so it has to reach `next build`:
+`fg-dist init` lists it in `turbo.json`'s `globalEnv`, since turbo hands a
+task only the variables it is told of. Apps declare it as optional; a
+distribution that is one site declares it in its monolith's `fairgarden.env`
+with that site as its `value`, so its builds refuse to run without it.
+
 ## Which app composes the others
 
 The app that composes modules is identified by its Next config calling

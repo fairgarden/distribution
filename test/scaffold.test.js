@@ -49,8 +49,17 @@ test('a repo keeps the workspace protocol, so no version is written back in', ()
 test('a monolith repo ignores the derived mount trees', async () => {
   const root = await scaffold(monolithRepo('acme'))
   const ignore = readFileSync(path.join(root, 'apps/monolith/.gitignore'), 'utf8')
+  // A build with a dist dir of its own leaves nothing to commit either.
+  assert.match(ignore, /^\.next-\*$/m)
   assert.match(ignore, /^\/app\/$/m)
   assert.match(ignore, /^\/pages\/$/m)
+})
+
+test('every build is told FG_TENANT, which apps with a tenant segment read when they build', async () => {
+  for (const files of [monolithRepo('acme'), distributionRepo('@acme/core')]) {
+    const root = await scaffold(files)
+    assert.deepEqual(readJson(root, 'turbo.json').globalEnv, ['FG_TENANT'])
+  }
 })
 
 test("a monolith's cached build brings back the derived mount trees", async () => {
