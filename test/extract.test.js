@@ -237,6 +237,9 @@ test('an extracted module carries a workspace for the packages inside it', async
   assert.match(body, /^ {2}- docs$/m)
   // pnpm 10 links nothing across a workspace unless told to.
   assert.match(body, /^linkWorkspacePackages: true$/m)
+  // Inside a distribution, pnpm 12 would install this second workspace
+  // before running any of its scripts.
+  assert.match(body, /^verifyDepsBeforeRun: false$/m)
 })
 
 test('a module with nothing nested in it gets no workspace file', async () => {

@@ -202,6 +202,19 @@ const nestedPackages = async (root: string): Promise<string[]> => {
 }
 
 /**
+ * Every module's workspace file carries this, so a distribution's build
+ * never installs a module's own workspace in the middle of it.
+ */
+const VERIFY_DEPS = [
+  '# pnpm 12 installs before `pnpm run` when this workspace looks uninstalled,',
+  '# which inside a distribution it always does: its root did the install. That',
+  '# is the second workspace above, whose dependencies are copies of the',
+  "# distribution's, and types from two copies do not match. Install first",
+  '# instead, as CI does.',
+  'verifyDepsBeforeRun: false',
+]
+
+/**
  * A workspace covering this repository and the packages inside it.
  *
  * The settings are not decoration: pnpm 10 defaults `linkWorkspacePackages` to
@@ -228,5 +241,6 @@ export const workspaceFile = (nested: string[]): string =>
     '# Keep plain semver ranges in package.json: the range is what a published',
     '# module is installed by, and what a distribution reads to resolve versions.',
     'saveWorkspaceProtocol: false',
+    ...VERIFY_DEPS,
     '',
   ].join('\n')

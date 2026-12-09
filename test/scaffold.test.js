@@ -53,6 +53,13 @@ test('a monolith repo ignores the derived mount trees', async () => {
   assert.match(ignore, /^\/pages\/$/m)
 })
 
+test("a monolith's cached build brings back the derived mount trees", async () => {
+  const root = await scaffold(monolithRepo('acme'))
+  const outputs = readJson(root, 'turbo.json').tasks['acme-monolith#build'].outputs
+  assert.ok(outputs.includes('app/**'))
+  assert.ok(outputs.includes('pages/**'))
+})
+
 test('a module repo wires up portability, lint and a portable Link', async () => {
   const root = await scaffold(moduleRepo('@acme/widget'))
 

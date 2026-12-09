@@ -75,6 +75,9 @@ const rootScripts = (monolith: boolean): Record<string, string> => {
 }
 
 const BUILD_OUTPUTS = ['.next/**', '!.next/cache/**', 'dist/**']
+// The trees withMonolith derives while `next build` runs: gitignored, so a
+// cached build has to bring them back, or Vercel finds no source for a route.
+const MONOLITH_BUILD_OUTPUTS = [...BUILD_OUTPUTS, 'app/**', 'pages/**']
 
 /**
  * The monolith compiles every app from its source, so its build waits for
@@ -94,7 +97,7 @@ const turboJson = (monolith: string | undefined): string =>
       dev: { dependsOn: ['^build'], persistent: true, cache: false },
       ...(monolith
         ? {
-            [`${monolith}#build`]: { dependsOn: ['^build:libs'], outputs: BUILD_OUTPUTS },
+            [`${monolith}#build`]: { dependsOn: ['^build:libs'], outputs: MONOLITH_BUILD_OUTPUTS },
             [`${monolith}#dev`]: { dependsOn: ['^build:libs'], persistent: true, cache: false },
           }
         : {}),
