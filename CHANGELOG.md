@@ -3,6 +3,8 @@
 ## 0.1.0-alpha.8
 
 - Update dependencies, among them `@babel/parser` 8, which needs Node 22.18 or later ([#11](https://github.com/fairgarden/distribution/pull/11))
+- A monolith's turbo build caches the `app/` and `pages/` trees `withMonolith` derives: they are gitignored, so a cached build left them out and Vercel could not deploy it ([#12](https://github.com/fairgarden/distribution/pull/12))
+- A module's workspace file sets `verifyDepsBeforeRun: false`, so pnpm 12 does not install the module's own workspace in the middle of a distribution's build ([#12](https://github.com/fairgarden/distribution/pull/12))
 
 ## 0.1.0-alpha.7
 
