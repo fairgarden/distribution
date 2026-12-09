@@ -399,8 +399,8 @@ const commitAll = (root: string, message: string): void => {
 }
 
 /**
- * Changes to tracked files only. In CI the checkout also has what the job made
- * — a lockfile it resolved, what it built — none of which a release commits.
+ * Changes to tracked files only. In CI the checkout also has what the job
+ * built, which a release does not commit.
  */
 const isDirtyTracked = (root: string): boolean =>
   (git(root, ['status', '--porcelain', '--untracked-files=no']) ?? '') !== ''
