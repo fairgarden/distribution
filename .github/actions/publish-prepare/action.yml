@@ -20,10 +20,7 @@ runs:
         # Inline rather than `node-version-file`, so this action works in a
         # repository that has no `.nvmrc`.
         node-version: 22
-        # No `cache: pnpm`: it needs a lockfile to hash, and a module developed
-        # inside a distribution keeps its lockfile in the distribution.
-        #
-        # No `registry-url` either. Given one, setup-node writes an .npmrc
+        # No `registry-url`. Given one, setup-node writes an .npmrc
         # with `_authToken=${NODE_AUTH_TOKEN}` and, with no token to put
         # there, exports a placeholder. npm then publishes with that instead of
         # exchanging the Actions OIDC token, and the registry answers
@@ -35,16 +32,11 @@ runs:
       shell: bash
       run: npm install -g npm@^11.5.1
 
+    # Every module commits a lockfile of its own, and what is published is
+    # built from exactly that.
     - name: Install
       shell: bash
-      run: |
-        if [ -f pnpm-lock.yaml ]; then
-          pnpm install --frozen-lockfile
-        else
-          # A module developed inside a distribution has no lockfile of its
-          # own; the distribution's workspace holds it.
-          pnpm install --no-frozen-lockfile
-        fi
+      run: pnpm install --frozen-lockfile
 
     - name: Build
       shell: bash

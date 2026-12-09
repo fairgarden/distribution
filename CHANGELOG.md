@@ -5,6 +5,8 @@
 - Update dependencies, among them `@babel/parser` 8, which needs Node 22.18 or later ([#11](https://github.com/fairgarden/distribution/pull/11))
 - A monolith's turbo build caches the `app/` and `pages/` trees `withMonolith` derives: they are gitignored, so a cached build left them out and Vercel could not deploy it ([#12](https://github.com/fairgarden/distribution/pull/12))
 - A module's workspace file sets `verifyDepsBeforeRun: false`, so pnpm 12 does not install the module's own workspace in the middle of a distribution's build ([#12](https://github.com/fairgarden/distribution/pull/12))
+- Commit a deduped `pnpm-lock.yaml`, so CI and releases install exactly what was resolved ([#13](https://github.com/fairgarden/distribution/pull/13))
+- The workflows it writes install with `--frozen-lockfile` alone, so a module without a lockfile of its own fails CI instead of resolving afresh ([#13](https://github.com/fairgarden/distribution/pull/13))
 
 ## 0.1.0-alpha.7
 

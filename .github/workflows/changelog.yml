@@ -33,13 +33,9 @@ jobs:
         with:
           node-version: 22
 
+      # A module or a distribution: either commits its lockfile.
       - name: Install
-        run: |
-          if [ -f pnpm-lock.yaml ]; then
-            pnpm install --frozen-lockfile
-          else
-            pnpm install --no-frozen-lockfile
-          fi
+        run: pnpm install --frozen-lockfile
 
       # Only where fg-dist is developed in this workspace — its own repository,
       # where it is the root pnpm otherwise leaves out, or a distribution's.

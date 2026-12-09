@@ -14,6 +14,7 @@ import {
 } from '../dist/release.js'
 import {
   publishWorkflow,
+  checkWorkflows,
   writeWorkflows,
   updateManifest,
   releaseScripts,
@@ -227,6 +228,16 @@ test('the workflow calls named scripts, not logic of its own', () => {
     '.github/actions/publish-prepare/action.yml',
     '.github/workflows/publish.yml',
   ])
+})
+
+test('every workflow installs from the lockfile the repository commits', () => {
+  const files = { ...publishWorkflow('@acme/widget'), ...checkWorkflows({ submodules: false }) }
+  for (const [name, body] of Object.entries(files)) {
+    if (!/pnpm install/.test(body)) continue
+    assert.match(body, /pnpm install --frozen-lockfile/, name)
+    // No fallback that resolves afresh when the lockfile is missing.
+    assert.equal(/--no-frozen-lockfile/.test(body), false, name)
+  }
 })
 
 test('the tool cannot depend on itself being published to release itself', () => {
