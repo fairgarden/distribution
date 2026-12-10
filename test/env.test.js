@@ -8,7 +8,7 @@ import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import { deploymentAt, distributionDeployments, envApp, missing, requirementsFor } from '../dist/env.js'
 import { assertTies, planCatchUp, planRotation, planSetup, remotesOf } from '../dist/env-vercel.js'
-import { secretValues } from '../dist/secrets.js'
+import { pointerVariable, secretValues } from '../dist/secrets.js'
 import { rotationWorkflow } from '../dist/workflows.js'
 
 process.env.GIT_CONFIG_COUNT = '1'
@@ -360,7 +360,7 @@ describe('setting up Vercel', () => {
     assert.equal(slot.sensitive, true)
     assert.ok(slot.value.length >= 40)
     // the pointer is only a letter, and readable
-    assert.deepEqual(vercel.value('acme-id', 'ACME_ID_SERVICE_MEMBERS_SECRET_CURRENT').value, 'A')
+    assert.deepEqual(vercel.value('acme-id', 'ACME_ID_SERVICE_MEMBERS_ROTATION').value, 'A')
     // one value, set alike in both projects: members signs in with what id checks
     assert.deepEqual(vercel.secret('acme-members', 'ACME_MEMBERS_CLIENT_SECRET'), [slot.value])
     assert.equal(vercel.value('acme-members', 'ACME_MEMBERS_SECRET_A').sensitive, true)
@@ -429,7 +429,7 @@ describe('setting up Vercel', () => {
     const values = vercel.secret('acme-core', 'ACME_MEMBERS_SECRET')
     assert.equal(values.length, 1)
     assert.notEqual(values[0], 'x')
-    assert.equal(vercel.value('acme-core', 'ACME_MEMBERS_SECRET_CURRENT').value, 'A')
+    assert.equal(vercel.value('acme-core', 'ACME_MEMBERS_ROTATION').value, 'A')
   })
 
   test('fills in a shared secret one side has by moving both to a new one, reading neither', async () => {
@@ -437,7 +437,7 @@ describe('setting up Vercel', () => {
     const vercel = fakeVercel({
       'acme-id': {
         ACME_ID_SERVICE_MEMBERS_SECRET_A: { production: { value: 'unseen', sensitive: true, updatedAt: 0 } },
-        ACME_ID_SERVICE_MEMBERS_SECRET_CURRENT: { production: { value: 'A', sensitive: false, updatedAt: 0 } },
+        ACME_ID_SERVICE_MEMBERS_ROTATION: { production: { value: 'A', sensitive: false, updatedAt: 0 } },
       },
     })
     await fgDist(root, ['env', 'setup'], { VERCEL_CLI: vercel.bin })
@@ -445,7 +445,7 @@ describe('setting up Vercel', () => {
     // id takes the new one and still accepts what it had; members sends the new one
     assert.equal(kept, 'unseen')
     assert.deepEqual(vercel.secret('acme-members', 'ACME_MEMBERS_CLIENT_SECRET'), [fresh])
-    assert.equal(vercel.value('acme-members', 'ACME_MEMBERS_CLIENT_SECRET_CURRENT').value, 'B')
+    assert.equal(vercel.value('acme-members', 'ACME_MEMBERS_CLIENT_ROTATION').value, 'B')
   })
 
   test('leaves a slot of a tied name alone in a project it is not declared for', async () => {
@@ -455,7 +455,7 @@ describe('setting up Vercel', () => {
     })
     await fgDist(root, ['env', 'setup'], { VERCEL_CLI: vercel.bin })
     assert.equal(vercel.value('acme-members', 'ACME_ID_SERVICE_MEMBERS_SECRET_A').value, 'stale')
-    assert.equal(vercel.value('acme-members', 'ACME_ID_SERVICE_MEMBERS_SECRET_CURRENT'), undefined)
+    assert.equal(vercel.value('acme-members', 'ACME_ID_SERVICE_MEMBERS_ROTATION'), undefined)
     const [value] = vercel.secret('acme-id', 'ACME_ID_SERVICE_MEMBERS_SECRET')
     assert.deepEqual(vercel.secret('acme-members', 'ACME_MEMBERS_CLIENT_SECRET'), [value])
   })
@@ -480,7 +480,7 @@ describe('setting up Vercel', () => {
     json(idManifest, id)
     const set = (value, updatedAt) => ({ production: { value, sensitive: true, updatedAt } })
     const vercel = fakeVercel({
-      'acme-members': { ACME_MEMBERS_SECRET_A: set('members-own', 1), ACME_MEMBERS_SECRET_CURRENT: set('A', 1) },
+      'acme-members': { ACME_MEMBERS_SECRET_A: set('members-own', 1), ACME_MEMBERS_ROTATION: set('A', 1) },
     })
     await fgDist(root, ['env', 'setup'], { VERCEL_CLI: vercel.bin })
     // members' is left as it was; id gets one of its own
@@ -507,7 +507,7 @@ describe('setting up Vercel', () => {
     const result = await fgDist(root, ['env', 'setup'], { VERCEL_CLI: vercel.bin })
     assert.doesNotMatch(result.stderr, /failed/)
     const log = vercel.read().log
-    assert.equal(log.filter((line) => line.startsWith('env add ACME_MEMBERS_CLIENT_SECRET_CURRENT production ')).length, 1)
+    assert.equal(log.filter((line) => line.startsWith('env add ACME_MEMBERS_CLIENT_ROTATION production ')).length, 1)
     const [value] = vercel.secret('acme-id', 'ACME_ID_SERVICE_MEMBERS_SECRET')
     assert.equal(vercel.secret('acme-members', 'ACME_MEMBERS_CLIENT_SECRET')[0], value)
   })
@@ -607,7 +607,7 @@ describe('rotating', () => {
     assert.equal(vercel.secret('acme-members', 'ACME_MEMBERS_CLIENT_SECRET')[0], fresh)
     // the new value went into the other slot, sensitive, and the pointer moved to it
     assert.equal(vercel.value('acme-id', 'ACME_ID_SERVICE_MEMBERS_SECRET_B').sensitive, true)
-    assert.equal(vercel.value('acme-id', 'ACME_ID_SERVICE_MEMBERS_SECRET_CURRENT').value, 'B')
+    assert.equal(vercel.value('acme-id', 'ACME_ID_SERVICE_MEMBERS_ROTATION').value, 'B')
 
     const log = vercel.read().log.slice(vercel.before.log.length)
     const step = (entry) => {
@@ -619,7 +619,7 @@ describe('rotating', () => {
     assert.ok(step('env add ACME_ID_SERVICE_MEMBERS_SECRET_B') < step('redeploy dpl_acme-id'))
     assert.ok(step('redeploy dpl_acme-id') < step('env add ACME_MEMBERS_CLIENT_SECRET_B'))
     // and each value before the pointer at it
-    assert.ok(step('env add ACME_MEMBERS_CLIENT_SECRET_B') < step('env update ACME_MEMBERS_CLIENT_SECRET_CURRENT'))
+    assert.ok(step('env add ACME_MEMBERS_CLIENT_SECRET_B') < step('env update ACME_MEMBERS_CLIENT_ROTATION'))
     // members' own session key waits for its client secret: one redeploy for both
     assert.equal(log.filter((line) => line.startsWith('redeploy dpl_acme-members')).length, 1)
   })
@@ -637,11 +637,11 @@ describe('rotating', () => {
 
   test('finds the slot in use from when each was set, where a team policy hides even the pointer', async () => {
     const { root, vercel } = await setUp(true, { policy: 'sensitive' })
-    assert.equal(vercel.value('acme-core', 'ACME_MEMBERS_SECRET_CURRENT').sensitive, true)
+    assert.equal(vercel.value('acme-core', 'ACME_MEMBERS_ROTATION').sensitive, true)
     for (const expected of ['B', 'A', 'B']) {
       const result = await fgDist(root, ['env', 'rotate', '--yes'], { VERCEL_CLI: vercel.bin })
       assert.equal(result.status, 0, result.stderr)
-      assert.equal(vercel.value('acme-core', 'ACME_MEMBERS_SECRET_CURRENT').value, expected)
+      assert.equal(vercel.value('acme-core', 'ACME_MEMBERS_ROTATION').value, expected)
       assert.equal(vercel.secret('acme-core', 'ACME_MEMBERS_SECRET').length, 2)
     }
   })
@@ -668,12 +668,12 @@ describe('rotating', () => {
       'acme-core': {
         ACME_MEMBERS_SECRET_A: readable('now', 2),
         ACME_MEMBERS_SECRET_B: readable('before', 1),
-        ACME_MEMBERS_SECRET_CURRENT: readable('A', 2),
+        ACME_MEMBERS_ROTATION: readable('A', 2),
       },
     })
     await fgDist(root, ['env', 'rotate', '--yes', '--no-redeploy', 'ACME_MEMBERS_SECRET'], { VERCEL_CLI: vercel.bin })
     assert.equal(vercel.value('acme-core', 'ACME_MEMBERS_SECRET_B').sensitive, true)
-    assert.equal(vercel.value('acme-core', 'ACME_MEMBERS_SECRET_CURRENT').value, 'B')
+    assert.equal(vercel.value('acme-core', 'ACME_MEMBERS_ROTATION').value, 'B')
   })
 
   test('takes a secret set by hand into its slots, keeping it for one rotation', async () => {
@@ -724,11 +724,11 @@ describe('rotating', () => {
       'acme-id': {
         ACME_ID_SERVICE_MEMBERS_SECRET_A: set('sent', 1),
         ACME_ID_SERVICE_MEMBERS_SECRET_B: set('unsent', 3),
-        ACME_ID_SERVICE_MEMBERS_SECRET_CURRENT: set('B', 3, false),
+        ACME_ID_SERVICE_MEMBERS_ROTATION: set('B', 3, false),
       },
       'acme-members': {
         ACME_MEMBERS_CLIENT_SECRET_A: set('sent', 1),
-        ACME_MEMBERS_CLIENT_SECRET_CURRENT: set('A', 1, false),
+        ACME_MEMBERS_CLIENT_ROTATION: set('A', 1, false),
       },
     })
     const result = await fgDist(root, ['env', 'rotate', '--yes', 'ACME_ID_SERVICE_MEMBERS_SECRET'], { VERCEL_CLI: vercel.bin })
@@ -782,9 +782,9 @@ describe('rotating', () => {
     const one = app('@acme/one', { ONE_KEY: { ...secret, sameAs: 'KEY' } })
     const other = app('@acme/other', { OTHER_KEY: secret })
     const remotes = [
-      remote('one', one, { ONE_KEY_A: variable(undefined, 5), ONE_KEY_CURRENT: variable('A', 5) }),
-      remote('checks', checks, { KEY_A: variable(undefined, 5), KEY_CURRENT: variable('A', 5) }),
-      remote('other', other, { OTHER_KEY_A: variable(undefined, 5), OTHER_KEY_CURRENT: variable('A', 5) }),
+      remote('one', one, { ONE_KEY_A: variable(undefined, 5), ONE_ROTATION: variable('A', 5) }),
+      remote('checks', checks, { KEY_A: variable(undefined, 5), ROTATION: variable('A', 5) }),
+      remote('other', other, { OTHER_KEY_A: variable(undefined, 5), OTHER_ROTATION: variable('A', 5) }),
     ]
     const projects = (live) => planCatchUp(remotes, new Map(remotes.map((each, index) => [each, live[index]]))).map((each) => each.remote.target.project)
     const at = (createdAt) => ({ id: 'dpl', createdAt })
@@ -806,9 +806,9 @@ describe('rotating', () => {
     const one = app('@acme/one', { ONE_KEY: { ...secret, sameAs: 'KEY' } })
     const two = app('@acme/two', { TWO_KEY: { ...secret, sameAs: 'KEY' } })
     const remotes = [
-      remote('checks', checks, { KEY_A: variable(undefined), KEY_CURRENT: variable('A') }),
-      remote('one', one, { ONE_KEY_A: variable(undefined), ONE_KEY_CURRENT: variable('A') }),
-      remote('two', two, { TWO_KEY_B: variable(undefined), TWO_KEY_CURRENT: variable('B') }),
+      remote('checks', checks, { KEY_A: variable(undefined), ROTATION: variable('A') }),
+      remote('one', one, { ONE_KEY_A: variable(undefined), ONE_ROTATION: variable('A') }),
+      remote('two', two, { TWO_KEY_B: variable(undefined), TWO_ROTATION: variable('B') }),
     ]
     assert.throws(() => planRotation(remotes), /ONE_KEY in one and TWO_KEY in two send one secret from different slots/)
   })
@@ -858,8 +858,8 @@ describe('rotating', () => {
     const x = app('@acme/x', { SESSION: secret })
     const y = app('@acme/y', { SESSION: { ...secret, sameAs: 'KEY' }, KEY: { ...secret, verifies: true } })
     const remotes = [
-      remote('x', x, { SESSION_A: variable(undefined), SESSION_CURRENT: variable('A') }),
-      remote('y', y, { SESSION_A: variable(undefined), SESSION_CURRENT: variable('A') }),
+      remote('x', x, { SESSION_A: variable(undefined), SESSION_ROTATION: variable('A') }),
+      remote('y', y, { SESSION_A: variable(undefined), SESSION_ROTATION: variable('A') }),
     ]
     const ambiguous = /SESSION is tied to KEY, and x and y both declare it/
     assert.throws(() => planRotation(remotes), ambiguous)
@@ -932,5 +932,24 @@ describe('migrating previews', () => {
     const root = distribution({ monolith: true })
     const result = await fgDist(root, ['env', 'preview-migrations'], { VERCEL_CLI: fakeVercel().bin })
     assert.match(result.stderr, /env preview-migrations takes on or off/)
+  })
+})
+
+describe('slot pointers', () => {
+  test('are named for no secret, so nothing takes them for one', () => {
+    assert.equal(pointerVariable('FG_MEMBERS_SECRET'), 'FG_MEMBERS_ROTATION')
+    assert.equal(pointerVariable('FG_ID_SERVICE_MEMBERS_SECRET'), 'FG_ID_SERVICE_MEMBERS_ROTATION')
+    assert.equal(pointerVariable('ACME_API_TOKEN'), 'ACME_API_ROTATION')
+    assert.deepEqual(secretValues('FG_X_SECRET', { FG_X_SECRET_A: 'a', FG_X_SECRET_B: 'b', FG_X_ROTATION: 'B' }), ['b', 'a'])
+  })
+
+  test('may not come out alike for two secrets an app rotates', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'pointers-'))
+    const rotated = { description: 'A key.', generate: 'secret', rotate: true }
+    json(path.join(dir, 'package.json'), {
+      name: '@acme/clash',
+      fairgarden: { env: { ACME_SECRET: rotated, ACME_KEY: rotated } },
+    })
+    assert.throws(() => envApp(dir), /ACME_KEY, whose slot pointer ACME_ROTATION would be ACME_SECRET's too/)
   })
 })

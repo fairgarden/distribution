@@ -32,7 +32,7 @@ export interface EnvDeclaration {
   /** A random value, which `setup` makes and `rotate` replaces. */
   generate?: 'secret'
   /**
-   * Kept in two slots, `NAME_A` and `NAME_B`, with `NAME_CURRENT` saying which
+   * Kept in two slots, `NAME_A` and `NAME_B`, with a pointer saying which
    * is in use (see secrets.ts): the app accepts both, so rotating one — a new
    * value in the other slot, never reading the old — fails nothing signed or
    * sent with it during the switch.
@@ -145,6 +145,17 @@ export const envApp = (root: string): EnvApp | undefined => {
     // anything else would be made, or asked for, once for each side.
     if (declaration.sameAs && !declaration.rotate) throw wrong('"sameAs" ties rotated secrets, and this is not one')
     if (declaration.sameAs && !VARIABLE.test(declaration.sameAs)) throw wrong('"sameAs" is not a variable name')
+  }
+  // A rotated secret's pointer is named from it, so two could come out alike.
+  const pointers = new Map<string, string>()
+  for (const [variable, declaration] of Object.entries(env)) {
+    if (!declaration.rotate) continue
+    const pointer = pointerVariable(variable)
+    const clash = pointers.get(pointer) ?? (env[pointer] ? pointer : undefined)
+    if (clash) {
+      throw new Error(`${name} declares ${variable}, whose slot pointer ${pointer} would be ${clash === pointer ? 'a variable it declares' : `${clash}'s too`}.`)
+    }
+    pointers.set(pointer, variable)
   }
   return { name, root, env, migrations }
 }
