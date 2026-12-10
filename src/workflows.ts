@@ -494,9 +494,6 @@ jobs:
 
 ${checkSetup}
 
-      - name: Install the Vercel CLI
-        run: npm install --global vercel@latest
-
       - name: Rotate, and redeploy production
         env:
           VERCEL_TOKEN: \${{ secrets.VERCEL_TOKEN }}

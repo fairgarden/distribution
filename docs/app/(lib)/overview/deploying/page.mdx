@@ -56,8 +56,8 @@ the release before it too.
 
 A build first checks that the deployment has what its apps need — `fg-dist env
 check`, from what each app declares — and refuses to go on without it, naming
-every variable. [`pnpm dist env setup`](/commands/env) adds them through the
-Vercel CLI: one project for a monolith, one per app without one, with the
+every variable. [`pnpm dist env setup`](/commands/env) adds them through
+Vercel's API: one project for a monolith, one per app without one, with the
 secrets apps share set alike in each. `pnpm dist env rotate` rotates them with
 no downtime, and `pnpm dist env workflow` schedules it monthly.
 

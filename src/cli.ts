@@ -1875,7 +1875,7 @@ const envCommand = async (args: Args): Promise<number> => {
         process.stdout.write(`${remote.target.project}  ${variable.padEnd(width)}  ${source}\n`)
       }
       if (!args.dryRun && plan.writes.length > 0) {
-        applySetup(plan, environment)
+        await applySetup(plan, environment)
         process.stdout.write(
           `Set ${plan.writes.length} variables in ${environment}, every secret sensitive. They apply from the next deployment.\n`
         )
@@ -1934,7 +1934,7 @@ const envCommand = async (args: Args): Promise<number> => {
         return answer === undefined ? 1 : 0
       }
     }
-    applyPreviewMigrations(changes, on)
+    await applyPreviewMigrations(changes, on)
     for (const { remote } of changes) {
       process.stdout.write(
         `${remote.target.project}  ${on ? `${MIGRATE_VARIABLE}=build set` : `${MIGRATE_VARIABLE} removed`} in Preview: ` +
@@ -1954,7 +1954,11 @@ const envCommand = async (args: Args): Promise<number> => {
     // A slot is chosen from the settings, so production has to be running them.
     const behind =
       environment === 'production'
-        ? planCatchUp(remotes, new Map(remotes.map((remote) => [remote, productionDeployment(remote.target)])), variables)
+        ? planCatchUp(
+            remotes,
+            new Map(await Promise.all(remotes.map(async (remote) => [remote, await productionDeployment(remote.target)] as const))),
+            variables
+          )
         : []
     if (behind.length > 0 && !args.redeploy) {
       const projects = behind.map(({ remote }) => remote.target.project)
@@ -1986,8 +1990,8 @@ const envCommand = async (args: Args): Promise<number> => {
         return answer === undefined ? 1 : 0
       }
     }
-    applyCatchUp(behind, { onProgress: (line) => process.stdout.write(`${line}\n`) })
-    applyRotation(phases, environment, {
+    await applyCatchUp(behind, { onProgress: (line) => process.stdout.write(`${line}\n`) })
+    await applyRotation(phases, environment, {
       redeploy: args.redeploy,
       onProgress: (line) => process.stdout.write(`${line}\n`),
     })
