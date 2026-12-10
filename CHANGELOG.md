@@ -6,6 +6,13 @@
 - A monolith's turbo build caches the `app/` and `pages/` trees `withMonolith` derives: they are gitignored, so a cached build left them out and Vercel could not deploy it ([#12](https://github.com/fairgarden/distribution/pull/12))
 - A module's workspace file sets `verifyDepsBeforeRun: false`, so pnpm 12 does not install the module's own workspace in the middle of a distribution's build ([#12](https://github.com/fairgarden/distribution/pull/12))
 - Commit a deduped `pnpm-lock.yaml`, so CI and releases install exactly what was resolved ([#13](https://github.com/fairgarden/distribution/pull/13))
+- `fg-dist init` lists `FG_TENANT` in `turbo.json`'s `globalEnv`, so a deployment serving one tenant of apps built for many has it when `next build` runs, and its cache is keyed by it ([#14](https://github.com/fairgarden/distribution/pull/14))
+- `pnpm dist env setup` and `pnpm dist env check` cover production and previews unless `--environment` names one, as the build's check says: a preview build is checked too, and setting up production alone left it failing ([#14](https://github.com/fairgarden/distribution/pull/14))
+- `pnpm dist env setup` and `rotate` no longer take what the Vercel CLI lists of an encrypted variable, its ciphertext, for its value: every rotated secret looked unset, so setup generated it again over the slot in use, and rotation wrote into that slot instead of the other ([#14](https://github.com/fairgarden/distribution/pull/14))
+- `pnpm dist env preview-migrations on|off` has preview builds migrate their own databases, once you confirm each preview has one, by setting `FG_MIGRATE=build` for Preview ([#14](https://github.com/fairgarden/distribution/pull/14))
+- A preview build that does not migrate warns, changing nothing, when its code expects migrations its database has not run ([#14](https://github.com/fairgarden/distribution/pull/14))
+- A production build records which database it migrated, and a preview build refuses to migrate that one, failing instead of changing production's schema under it ([#14](https://github.com/fairgarden/distribution/pull/14))
+- A scaffolded monolith and module ignore `.next-*`, the dist dirs of builds given their own with `NEXT_DIST_DIR` ([#14](https://github.com/fairgarden/distribution/pull/14))
 - The workflows it writes install with `--frozen-lockfile` alone, so a module without a lockfile of its own fails CI instead of resolving afresh ([#13](https://github.com/fairgarden/distribution/pull/13))
 
 ## 0.1.0-alpha.7

@@ -46,10 +46,30 @@ With `--build` it only migrates where a build is meant to:
 | Anywhere else | migrates with `FG_MIGRATE=build` |
 | `FG_MIGRATE=skip` | never migrates |
 
-A preview is opted in rather than out: set `FG_MIGRATE=build` for the Preview
-environment once each preview has a database of its own, as Neon's branching
-gives it. Until then, a preview reaching production's database would take a
-branch's migrations there before the branch is merged.
+A preview is opted in rather than out, once each preview has a database of its
+own — a branch of production's that the database's integration makes for each
+deployment, say. Until then, a preview reaching production's database would
+take a branch's migrations there before the branch is merged.
+[`pnpm dist env preview-migrations on`](/commands/env#migrating-previews) sets
+`FG_MIGRATE=build` for Preview.
+
+A preview that does not migrate still looks, changing nothing, and warns when
+its code expects migrations its database has not run — otherwise the first sign
+is a request failing on a column that is not there:
+
+```
+Not migrating: a preview build only migrates with FG_MIGRATE=build, ….
+Warning: this preview's code expects migrations its databases have not run:
+  @fairgarden/id  (DATABASE_URL_UNPOOLED)  0003_tenants
+```
+
+A production build records which database it migrated — its host, port and
+name, never its credentials — in `fairgarden_production_databases`. A preview
+build told to migrate refuses a database recorded there, failing the build
+rather than migrating production's under it. A branch copied from production's
+database copies the record too, but is somewhere else, so it migrates. Until a
+production build has recorded its database, a preview cannot tell, and says so
+in the build log.
 
 Migrations run in the order drizzle-kit's journal lists them, and what has run
 has to be where that starts. A branch merged with a migration earlier in the
