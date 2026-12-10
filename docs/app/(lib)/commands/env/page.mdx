@@ -10,6 +10,7 @@ pnpm dist env check [--build] [--environment production|preview]
 pnpm dist env setup [--environment production|preview] [--dry-run]
 pnpm dist env rotate [variable...] [--yes] [--no-redeploy] [--dry-run]
 pnpm dist env workflow
+pnpm dist env preview-migrations on|off [--yes] [--dry-run]
 ```
 
 ## Which deployments
@@ -148,6 +149,27 @@ pnpm dist env workflow
 Writes `.github/workflows/rotate-secrets.yml`, which rotates on the 1st of every
 month and on demand. It signs in to Vercel with `VERCEL_TOKEN`, an Actions
 secret of the repository.
+
+## Migrating previews
+
+```bash
+pnpm dist env preview-migrations on
+```
+
+Has preview builds [migrate](/commands/migrate) the database each is given, by
+setting `FG_MIGRATE=build` for Preview in each project that deploys an app with
+migrations; `off` removes it. Production builds always migrate.
+
+That is right only once each preview has a database of its own, which Vercel's
+settings cannot show: an integration that makes one for each deployment hands it
+over as the deployment is made, and the project still lists the variable it
+replaces. So `on` says what it can see — a database variable that is one record
+for Preview and Production, which previews use unless something replaces it —
+and asks you to confirm; `--yes` confirms without asking. A preview build that
+finds its database is the one production builds migrate refuses it, and fails.
+
+An `FG_MIGRATE` that is one record for Preview and Production is refused, as
+rotation refuses one: changing it would change production too.
 
 ## What an app declares
 

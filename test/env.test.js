@@ -888,3 +888,49 @@ describe('rotating', () => {
     assert.deepEqual(vercel.read().projects, vercel.before.projects)
   })
 })
+
+describe('migrating previews', () => {
+  const both = (value) => {
+    const record = { value, sensitive: true, updatedAt: 0, shared: ['production', 'preview'] }
+    return { production: record, preview: record }
+  }
+
+  test('turns preview migrations on once told each preview has a database of its own, and off', async () => {
+    const root = distribution({ monolith: true })
+    const vercel = fakeVercel({ 'acme-core': { DATABASE_URL: both('postgres://db') } })
+    const asked = await fgDist(root, ['env', 'preview-migrations', 'on'], { VERCEL_CLI: vercel.bin })
+    assert.equal(asked.status, 1)
+    assert.match(asked.stdout, /acme-core: DATABASE_URL is one variable for Preview and Production/)
+    assert.match(asked.stdout, /Pass --yes/)
+    assert.equal(vercel.value('acme-core', 'FG_MIGRATE', 'preview'), undefined)
+
+    const on = await fgDist(root, ['env', 'preview-migrations', 'on', '--yes'], { VERCEL_CLI: vercel.bin })
+    assert.equal(on.status, 0, on.stderr)
+    assert.match(on.stdout, /acme-core {2}FG_MIGRATE=build set in Preview/)
+    assert.deepEqual(vercel.value('acme-core', 'FG_MIGRATE', 'preview').value, 'build')
+    assert.equal(vercel.value('acme-core', 'FG_MIGRATE', 'preview').sensitive, false)
+    // production always migrates, and is left alone
+    assert.equal(vercel.value('acme-core', 'FG_MIGRATE'), undefined)
+
+    const off = await fgDist(root, ['env', 'preview-migrations', 'off'], { VERCEL_CLI: vercel.bin })
+    assert.equal(off.status, 0, off.stderr)
+    assert.equal(vercel.value('acme-core', 'FG_MIGRATE', 'preview'), undefined)
+    assert.match((await fgDist(root, ['env', 'preview-migrations', 'off'], { VERCEL_CLI: vercel.bin })).stdout, /do not migrate already/)
+  })
+
+  test('leaves an FG_MIGRATE that is one variable with production alone', async () => {
+    const root = distribution({ monolith: true })
+    const record = { value: 'skip', sensitive: false, updatedAt: 0, shared: ['production', 'preview'] }
+    const vercel = fakeVercel({ 'acme-core': { FG_MIGRATE: { production: record, preview: record } } })
+    const result = await fgDist(root, ['env', 'preview-migrations', 'on', '--yes'], { VERCEL_CLI: vercel.bin })
+    assert.notEqual(result.status, 0)
+    assert.match(result.stderr, /FG_MIGRATE in acme-core is one variable for production, preview/)
+    assert.equal(vercel.value('acme-core', 'FG_MIGRATE', 'preview').value, 'skip')
+  })
+
+  test('takes on or off, and nothing else', async () => {
+    const root = distribution({ monolith: true })
+    const result = await fgDist(root, ['env', 'preview-migrations'], { VERCEL_CLI: fakeVercel().bin })
+    assert.match(result.stderr, /env preview-migrations takes on or off/)
+  })
+})

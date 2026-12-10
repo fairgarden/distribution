@@ -72,7 +72,7 @@ export const inBuild = (env: Env): BuildDecision => {
     return {
       migrate: false,
       reason:
-        'a preview build only migrates with FG_MIGRATE=build, set for Preview once each preview has its own database',
+        'a preview build only migrates with FG_MIGRATE=build, which `pnpm dist env preview-migrations on` sets for Preview once each preview has its own database',
     }
   }
   return { migrate: false, reason: 'this is not a Vercel production build; FG_MIGRATE=build migrates here' }
@@ -149,7 +149,69 @@ export interface MigrateResult {
   status?: MigrationStatus[]
   /** Why nothing was done, when nothing was. */
   skipped?: string
+  /** Something the build log should say about it. */
+  note?: string
 }
+
+/**
+ * Which database a URL names, without its credentials: what a production
+ * build records and a preview build compares, to tell whether they share one.
+ */
+export const databaseIdentity = (url: string): string => {
+  const parsed = new URL(url)
+  // Postgres takes a missing database name to be the user's.
+  const name = decodeURIComponent(parsed.pathname.replace(/^\//, '')) || decodeURIComponent(parsed.username)
+  return `${parsed.hostname.toLowerCase()}:${parsed.port || '5432'}/${name}`
+}
+
+/** Where production builds record the databases they migrate. */
+const PRODUCTION = 'fairgarden_production_databases'
+
+/** The databases production builds have recorded migrating, or undefined when none has. */
+const productionDatabases = async (pool: MigrationPool): Promise<Set<string> | undefined> => {
+  const client = await pool.connect()
+  try {
+    const { rows } = await client.query('select to_regclass($1) is not null as exists', [PRODUCTION])
+    if (!rows[0]?.exists) return undefined
+    const { rows: found } = await client.query(`select identity from ${PRODUCTION}`)
+    return new Set(found.map((row: { identity: string }) => row.identity))
+  } finally {
+    client.release()
+  }
+}
+
+const recordProduction = async (pool: MigrationPool, identity: string): Promise<void> => {
+  const client = await pool.connect()
+  try {
+    await client.query('begin')
+    try {
+      // Two production builds at once would otherwise both create the table.
+      await client.query('select pg_advisory_xact_lock(hashtext($1))', [PRODUCTION])
+      await client.query(
+        `create table if not exists ${PRODUCTION} (identity text primary key, recorded_at timestamptz not null default now())`
+      )
+      await client.query(
+        `insert into ${PRODUCTION} (identity) values ($1) on conflict (identity) do update set recorded_at = now()`,
+        [identity]
+      )
+      await client.query('commit')
+    } catch (error) {
+      await client.query('rollback').catch(() => undefined)
+      throw error
+    }
+  } finally {
+    client.release()
+  }
+}
+
+/** What each database has yet to run that its app's code expects: pending migrations, and applied ones since edited. */
+export const behind = (results: MigrateResult[]): Array<{ result: MigrateResult; tags: string[] }> =>
+  results.flatMap((result) => {
+    const tags = (result.status ?? [])
+      .filter((row) => row.state === 'pending' || row.state === 'edited')
+      .map((row) => (row.state === 'edited' ? `${row.tag} (edited since it ran)` : row.tag))
+    return tags.length > 0 ? [{ result, tags }] : []
+  })
 
 export interface MigrateOptions {
   action: MigrateAction
@@ -200,7 +262,24 @@ export const runMigrations = async (
         const changed = await rollback(pool, target.directory, target, { steps: action.steps, to: action.to })
         results.push({ target, database, changed })
       } else {
-        results.push({ target, database, changed: await migrate(pool, target.directory, target) })
+        const identity = databaseIdentity(database.url)
+        let note: string | undefined
+        // A preview told to migrate does, unless its database is the one
+        // production migrates: then its migrations would reach production
+        // before the branch does, under the release production runs.
+        if (build && env.VERCEL_ENV === 'preview') {
+          const production = await productionDatabases(pool)
+          if (production?.has(identity)) {
+            throw new Error(
+              `this preview's database (${identity}) is the one production migrates, so it is not migrated here. ` +
+                'Give each preview a database of its own, or take FG_MIGRATE=build off Preview.'
+            )
+          }
+          if (!production) note = 'no production build has recorded its database here yet, so whether this is it cannot be told'
+        }
+        const changed = await migrate(pool, target.directory, target)
+        if (build && env.VERCEL_ENV === 'production') await recordProduction(pool, identity)
+        results.push({ target, database, changed, ...(note ? { note } : {}) })
       }
     } catch (error) {
       throw new MigrateError(`${target.name}: ${error instanceof Error ? error.message : String(error)}`)

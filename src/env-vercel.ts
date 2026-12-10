@@ -615,3 +615,46 @@ export const applyRotation = (
     }
   }
 }
+
+/** The variable that has a preview build migrate its database. */
+export const MIGRATE_VARIABLE = 'FG_MIGRATE'
+
+export interface PreviewMigrations {
+  remote: Remote
+  /** Whether Preview has FG_MIGRATE set now, to whatever. */
+  exists: boolean
+  /**
+   * The database variables its apps read that are one record for Preview and
+   * Production: unless an integration gives each preview its own as it
+   * deploys, which the project's settings do not show, previews use
+   * production's database.
+   */
+  shared: string[]
+}
+
+/**
+ * What turning migrations in preview builds on or off changes: each project
+ * deploying an app with migrations, as its Preview environment is (`remotes`
+ * listed for `preview`).
+ */
+export const planPreviewMigrations = (remotes: Remote[]): PreviewMigrations[] =>
+  remotes
+    .filter((remote) => remote.deployment.apps.some((app) => app.migrations))
+    .map((remote) => {
+      const exists = remote.existing.has(MIGRATE_VARIABLE)
+      if (exists) assertOwnRecord(remote, MIGRATE_VARIABLE)
+      const shared = new Set<string>()
+      for (const app of remote.deployment.apps) {
+        // The variable the app would read: the first of its own that is set.
+        const used = app.migrations?.database.find((variable) => remote.existing.has(variable))
+        if (used && remote.existing.get(used)!.targets.includes('production')) shared.add(used)
+      }
+      return { remote, exists, shared: [...shared] }
+    })
+
+export const applyPreviewMigrations = (plan: PreviewMigrations[], on: boolean): void => {
+  for (const { remote, exists } of plan) {
+    if (on) setVariable(remote.target, MIGRATE_VARIABLE, 'preview', 'build', { sensitive: false, exists })
+    else if (exists) removeVariable(remote.target, MIGRATE_VARIABLE, 'preview')
+  }
+}

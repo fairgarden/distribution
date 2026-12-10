@@ -10,7 +10,7 @@ import { PGlite } from '@electric-sql/pglite'
 import { PGLiteSocketServer } from '@electric-sql/pglite-socket'
 import pg from 'pg'
 import { declaredMigrations, migrate, rollback, status, withoutComments } from '../dist/migrations.js'
-import { databaseOf, inBuild, migrationTargets, runMigrations } from '../dist/migrate.js'
+import { databaseIdentity, databaseOf, inBuild, migrationTargets, runMigrations } from '../dist/migrate.js'
 
 const CLI = fileURLToPath(new URL('../dist/cli.js', import.meta.url))
 
@@ -328,13 +328,13 @@ const monolith = () => {
  */
 const fgDist = async (cwd, args, env) => {
   try {
-    const { stdout } = await promisify(execFile)(process.execPath, [CLI, ...args], {
+    const { stdout, stderr } = await promisify(execFile)(process.execPath, [CLI, ...args], {
       cwd,
       encoding: 'utf8',
       // Only what the test gives it: none of the host's database variables.
       env: { PATH: process.env.PATH, ...env },
     })
-    return { status: 0, stdout }
+    return { status: 0, stdout, stderr }
   } catch (error) {
     return { status: error.code, stdout: error.stdout, stderr: error.stderr }
   }
@@ -478,3 +478,55 @@ describe('migrating a monolith', () => {
   })
 })
 
+
+describe('previews', () => {
+  // Production's database, and a preview's own.
+  const production = useDatabase()
+  const preview = useDatabase()
+  const build = (env) => ({ VERCEL: '1', ...env })
+
+  test("a preview that does not migrate warns when its code is ahead of its database", async () => {
+    const { root } = monolith()
+    const result = await fgDist(root, ['migrate', '--build'], build({ VERCEL_ENV: 'preview', DATABASE_URL: production.url }))
+    assert.equal(result.status, 0, result.stderr)
+    assert.match(result.stdout, /Not migrating: a preview build only migrates with FG_MIGRATE=build/)
+    assert.match(result.stderr, /Warning: this preview's code expects migrations its databases have not run:/)
+    assert.match(result.stderr, /@acme\/id\s+\(DATABASE_URL\)\s+0000_init/)
+    assert.match(result.stderr, /pnpm dist env preview-migrations on/)
+    // it only looked
+    assert.deepEqual(await tables(production, 'mid\\_'), [])
+
+    // told to skip, it does not even look
+    const skipped = await fgDist(root, ['migrate', '--build'], build({ VERCEL_ENV: 'preview', FG_MIGRATE: 'skip', DATABASE_URL: production.url }))
+    assert.doesNotMatch(skipped.stderr, /Warning/)
+  })
+
+  test("refuses to migrate production's database from a preview, and migrates its own", async () => {
+    const { root } = monolith()
+    const deployed = await fgDist(root, ['migrate', '--build'], build({ VERCEL_ENV: 'production', DATABASE_URL: production.url }))
+    assert.equal(deployed.status, 0, deployed.stderr)
+
+    const onProduction = await fgDist(root, ['migrate', '--build'], build({ VERCEL_ENV: 'preview', FG_MIGRATE: 'build', DATABASE_URL: production.url }))
+    assert.notEqual(onProduction.status, 0)
+    assert.match(onProduction.stderr, /@acme\/id: this preview's database \(127\.0\.0\.1:\d+\/postgres\) is the one production migrates/)
+
+    const own = await fgDist(root, ['migrate', '--build'], build({ VERCEL_ENV: 'preview', FG_MIGRATE: 'build', DATABASE_URL: preview.url }))
+    assert.equal(own.status, 0, own.stderr)
+    assert.match(own.stdout, /@acme\/id\s+applied 0000_init/)
+  })
+
+  test('says when no production build has recorded its database to compare with', async () => {
+    const { root } = monolith()
+    // a preview's own database, copied from production's before production recorded it
+    await preview.pool.query('drop table if exists fairgarden_production_databases')
+    await preview.pool.query('drop table if exists mid_migrations, mid_accounts, mmembers_migrations, mmembers_members')
+    const result = await fgDist(root, ['migrate', '--build'], build({ VERCEL_ENV: 'preview', FG_MIGRATE: 'build', DATABASE_URL: preview.url }))
+    assert.equal(result.status, 0, result.stderr)
+    assert.match(result.stdout, /@acme\/id\s+no production build has recorded its database here yet/)
+  })
+
+  test('names a database by where it is, without its credentials', () => {
+    assert.equal(databaseIdentity('postgres://u:secret@Ep-One.example.com/app?sslmode=require'), 'ep-one.example.com:5432/app')
+    assert.equal(databaseIdentity('postgres://owner@db.example.com:6543'), 'db.example.com:6543/owner')
+  })
+})

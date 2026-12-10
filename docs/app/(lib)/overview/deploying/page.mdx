@@ -47,8 +47,10 @@ database it uses; deployed separately, each app migrates its own.
 
 Vercel production builds migrate. A preview build does only once it is given
 `FG_MIGRATE=build` — which is right when each preview has its own database, and
-wrong while they share production's. A Vercel rollback runs no build, so it
-undoes no migration: each has to work with the release before it too.
+wrong while they share production's; `pnpm dist env preview-migrations on` sets
+it, and a preview that does not migrate warns when its database is behind. A
+Vercel rollback runs no build, so it undoes no migration: each has to work with
+the release before it too.
 
 ## Environment
 

@@ -7,7 +7,7 @@ import { addModule } from './add-module.ts'
 import { extractModule } from './extract.ts'
 import { writeReadmes } from './readme.ts'
 import { verify } from './verify.ts'
-import { inBuild, loadEnvFiles, migrationTargets, runMigrations, type MigrateAction } from './migrate.ts'
+import { behind, inBuild, loadEnvFiles, migrationTargets, runMigrations, type MigrateAction } from './migrate.ts'
 import {
   deploymentAt,
   describeMissing,
@@ -18,10 +18,13 @@ import {
 } from './env.ts'
 import {
   applyCatchUp,
+  applyPreviewMigrations,
   applyRotation,
   applySetup,
+  MIGRATE_VARIABLE,
   missingRemotely,
   planCatchUp,
+  planPreviewMigrations,
   planRotation,
   planSetup,
   remotesOf,
@@ -109,6 +112,8 @@ Commands:
   env setup            Add what each deployment's Vercel project lacks: secrets generated, the rest asked
   env rotate [var...]  Rotate the generated secrets with no downtime, and redeploy production
   env workflow         Write the workflow that rotates them every month
+  env preview-migrations on|off
+                       Whether preview builds migrate their databases: on once each preview has its own
   inherit              Add the modules the distribution this extends ships, and this does not
   sync                 Report which modules have newer versions available
   bump [name...]       Move modules to their newest non-major version; a fork merges it
@@ -160,7 +165,7 @@ Options:
   --steps <n>          How many to roll back (migrate --rollback)
   --environment <env>  Vercel environment, production or preview: check and setup do both by default, rotate production (env)
   --no-redeploy        Rotate without redeploying production (env rotate)
-  --yes                Rotate without asking first (env rotate)
+  --yes                Go ahead without asking first (env rotate, env preview-migrations on)
 `
 
 interface Args {
@@ -1128,13 +1133,14 @@ const main = async (): Promise<number> => {
     const envFiles = loadEnvFiles(root, { dev: !args.build && process.env.NODE_ENV !== 'production' })
     if (envFiles.length > 0) process.stdout.write(`Environment from ${envFiles.join(', ')}\n`)
 
+    let skipping = false
     if (args.build) {
       const decision = inBuild(process.env)
-      if (!decision.migrate) {
-        process.stdout.write(`Not migrating: ${decision.reason}.\n`)
-        return 0
-      }
-      process.stdout.write(`Migrating: ${decision.reason}.\n`)
+      skipping = !decision.migrate
+      process.stdout.write(`${skipping ? 'Not migrating' : 'Migrating'}: ${decision.reason}.\n`)
+      // Only a preview left to its default is looked at: FG_MIGRATE=skip says
+      // not to touch the database, and anywhere else nothing is deployed.
+      if (skipping && !(process.env.VERCEL && process.env.VERCEL_ENV === 'preview' && !process.env.FG_MIGRATE)) return 0
     }
 
     let targets = migrationTargets(root)
@@ -1159,6 +1165,32 @@ const main = async (): Promise<number> => {
       )
     }
 
+    // A preview that does not migrate still says when its code is ahead of
+    // its database: otherwise the first sign is a request failing on a column
+    // that is not there.
+    if (skipping) {
+      try {
+        const late = behind(await runMigrations(targets, { action: { kind: 'status' }, build: true }))
+        if (late.length > 0) {
+          const width = pad(late.map(({ result }) => result.target.name))
+          process.stderr.write("Warning: this preview's code expects migrations its databases have not run:\n")
+          for (const { result, tags } of late) {
+            process.stderr.write(`  ${result.target.name.padEnd(width)}  (${result.database?.variable})  ${tags.join(', ')}\n`)
+          }
+          process.stderr.write(
+            'Whatever uses them fails until they run. If each preview has a database of its own, ' +
+              '`pnpm dist env preview-migrations on` has preview builds migrate it. If previews share production\'s, they run ' +
+              'when production deploys this: migrating from a preview would change its schema under production.\n'
+          )
+        }
+      } catch (error) {
+        process.stdout.write(
+          `Could not check whether its databases are behind: ${error instanceof Error ? error.message : String(error)}\n`
+        )
+      }
+      return 0
+    }
+
     const action: MigrateAction = args.status
       ? { kind: 'status' }
       : args.rollback
@@ -1167,9 +1199,10 @@ const main = async (): Promise<number> => {
 
     const results = await runMigrations(targets, { action, build: args.build })
     const width = pad(results.map((result) => result.target.name))
-    for (const { target, database, changed, status: rows, skipped } of results) {
+    for (const { target, database, changed, status: rows, skipped, note } of results) {
       const name = target.name.padEnd(width)
       const where = database ? `  (${database.variable})` : ''
+      if (note) process.stdout.write(`${name}  ${note}\n`)
       if (skipped) {
         process.stdout.write(`${name}  skipped: ${skipped}\n`)
       } else if (rows) {
@@ -1744,8 +1777,8 @@ const envCommand = async (args: Args): Promise<number> => {
   // Every preview is checked as it builds too, so setting up — or checking —
   // one environment unasked would leave the other's builds to fail.
   const environments = args.environment ? [args.environment] : ['production', 'preview']
-  if (!['check', 'setup', 'rotate', 'workflow'].includes(action)) {
-    throw new Error(`env takes check, setup, rotate or workflow, not ${action}.`)
+  if (!['check', 'setup', 'rotate', 'workflow', 'preview-migrations'].includes(action)) {
+    throw new Error(`env takes check, setup, rotate, workflow or preview-migrations, not ${action}.`)
   }
 
   // The build's own check: what this deployment is about to run with.
@@ -1857,6 +1890,60 @@ const envCommand = async (args: Args): Promise<number> => {
     return unresolved ? 1 : 0
   }
 
+  if (action === 'preview-migrations') {
+    const [state] = variables
+    if (state !== 'on' && state !== 'off') throw new Error('env preview-migrations takes on or off.')
+    if (args.environment && args.environment !== 'preview') {
+      throw new Error('Production builds always migrate: preview-migrations is for Preview alone.')
+    }
+    const plan = planPreviewMigrations(await remotesIn('preview'))
+    if (plan.length === 0) {
+      process.stdout.write('Nothing this distribution deploys has migrations.\n')
+      return 0
+    }
+    const on = state === 'on'
+    if (on) {
+      for (const { remote, shared } of plan) {
+        process.stdout.write(
+          shared.length > 0
+            ? `${remote.target.project}: ${shared.join(', ')} ${shared.length > 1 ? 'are' : 'is'} one variable for Preview ` +
+                "and Production, so a preview uses production's database unless an integration gives each preview " +
+                "its own as it deploys, which the project's settings do not show.\n"
+            : `${remote.target.project}: Preview has database variables of its own.\n`
+        )
+      }
+      process.stdout.write(
+        'Preview builds will migrate the database each is given, which is right only when each preview has its ' +
+          "own. A preview build refuses a database production builds have recorded migrating; they record it from " +
+          'this version on.\n'
+      )
+    }
+    const changes = plan.filter(({ exists }) => on || exists)
+    if (changes.length === 0) {
+      process.stdout.write('Preview builds do not migrate already.\n')
+      return 0
+    }
+    if (args.dryRun) {
+      process.stdout.write(`Dry run: would ${on ? 'set' : 'remove'} ${MIGRATE_VARIABLE}${on ? '=build' : ''} in Preview.\n`)
+      return 0
+    }
+    if (on && !args.yes) {
+      const answer = await prompt('Does each preview deployment get a database of its own? [y/N] ')
+      if (!/^y(es)?$/i.test(answer ?? '')) {
+        process.stdout.write(answer === undefined ? 'Pass --yes to turn it on without being asked.\n' : 'Nothing changed.\n')
+        return answer === undefined ? 1 : 0
+      }
+    }
+    applyPreviewMigrations(changes, on)
+    for (const { remote } of changes) {
+      process.stdout.write(
+        `${remote.target.project}  ${on ? `${MIGRATE_VARIABLE}=build set` : `${MIGRATE_VARIABLE} removed`} in Preview: ` +
+          `preview builds ${on ? 'migrate' : 'do not migrate'} from the next one on.\n`
+      )
+    }
+    return 0
+  }
+
   if (action === 'rotate') {
     const remotes = await remotesIn(environment)
     const phases = planRotation(remotes, variables)
@@ -1908,7 +1995,7 @@ const envCommand = async (args: Args): Promise<number> => {
     return 0
   }
 
-  throw new Error(`env takes check, setup, rotate or workflow, not ${action}.`)
+  throw new Error(`env takes check, setup, rotate, workflow or preview-migrations, not ${action}.`)
 }
 
 main().then(
