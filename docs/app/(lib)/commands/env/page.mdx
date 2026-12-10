@@ -2,7 +2,7 @@
 
 What a deployment needs in its environment, from what its apps declare: a
 build that refuses to deploy without it and says exactly what to add, a setup
-that adds it through the Vercel CLI, and a rotation of the secrets it
+that adds it through Vercel's API, and a rotation of the secrets it
 generated, with no downtime.
 
 ```bash
@@ -44,6 +44,11 @@ first time, and writes it down:
 }
 ```
 
+It calls Vercel's REST API, signed in with `VERCEL_TOKEN` where that is set —
+in CI — and otherwise as the Vercel CLI is: the login `vercel login` saved,
+which the CLI is run to refresh once it has expired, acting in the CLI's current
+team unless `scope` names one. Without either, it says to sign in.
+
 ## In the build
 
 ```bash
@@ -73,7 +78,8 @@ turns it off. It reads the environment files Next reads for a build, as
 [`migrate`](/commands/migrate) does.
 
 Without `--build`, it checks each deployment's Vercel project instead, through
-the CLI, for production and previews both, or the one `--environment` names.
+Vercel's API, for production and previews both, or the one `--environment`
+names.
 
 ## Setting it up
 
@@ -98,8 +104,8 @@ Adds what each project is missing, and nothing it has:
 It sets up production and previews, since a preview build is checked as
 production's is. Each has its own: a secret made for one is not the other's,
 and what it asks, it asks for each. `--environment` sets up the one it names.
-Values go to the CLI on standard input, never as arguments any other process
-could read.
+Values go to Vercel in the body of an API request, never as arguments any
+other process could read.
 
 ## Rotating secrets
 
@@ -125,7 +131,7 @@ Production is redeployed after each step — the deployment serving it now, so a
 instant rollback is kept, not undone.
 
 Which slot is in use is the one set most recently, which Vercel says of any
-variable: the CLI lists the pointer encrypted, or — where a team policy makes
+variable: the API lists the pointer encrypted, or — where a team policy makes
 every variable sensitive (Team Settings → Security & Privacy) — not at all, so
 it is never read. A secret set by hand
 as plain `NAME` is still accepted beside the slots the first rotation starts,

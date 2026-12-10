@@ -250,7 +250,7 @@ export const remotesOf = async (
       )
     }
     const target = { project: name, scope: config.scope }
-    remotes.push({ deployment, at, target, existing: listVariables(target, environment) })
+    remotes.push({ deployment, at, target, existing: await listVariables(target, environment) })
   }
   if (changed && save) saveVercelConfig(distribution, config)
   return remotes
@@ -285,7 +285,7 @@ export interface Write {
 
 /**
  * The slot a rotated secret is using in a project, or undefined for one set by
- * hand, or not at all. The pointer says, where it can be read; the CLI lists
+ * hand, or not at all. The pointer says, where it can be read; the API lists
  * it encrypted, or not at all where a team policy made it sensitive, and then
  * the slot set most recently is the one — Vercel says when each was set,
  * sensitive or not. With no pointer, no
@@ -407,9 +407,9 @@ export const planSetup = async (
   return plan
 }
 
-export const applySetup = (plan: SetupPlan, environment: string): void => {
-  for (const { remote, variable, value, sensitive, exists } of plan.writes) {
-    setVariable(remote.target, variable, environment, value, { sensitive, exists })
+export const applySetup = async (plan: SetupPlan, environment: string): Promise<void> => {
+  for (const { remote, variable, value, sensitive } of plan.writes) {
+    await setVariable(remote.target, variable, environment, value, { sensitive, existing: remote.existing.get(variable) })
   }
 }
 
@@ -521,10 +521,13 @@ export const planCatchUp = (
 }
 
 /** Redeploy production where it is behind its settings, in order, each before the next. */
-export const applyCatchUp = (behind: CatchUp[], { onProgress }: { onProgress?: (line: string) => void } = {}): void => {
+export const applyCatchUp = async (
+  behind: CatchUp[],
+  { onProgress }: { onProgress?: (line: string) => void } = {}
+): Promise<void> => {
   for (const { remote, live } of behind) {
     onProgress?.(`${remote.target.project}  redeploying production, made before its secrets last changed…`)
-    const url = redeploy(remote.target, live.id)
+    const url = await redeploy(remote.target, live.id)
     onProgress?.(`${remote.target.project}  ${url || 'redeployed'}`)
   }
 }
@@ -588,29 +591,35 @@ export const planRotation = (remotes: Remote[], only: string[] = []): Rotation[]
 }
 
 /** Rotate phase by phase, redeploying production after each so the next can rely on it. */
-export const applyRotation = (
+export const applyRotation = async (
   phases: Rotation[][],
   environment: string,
   { redeploy: shouldRedeploy = true, onProgress }: { redeploy?: boolean; onProgress?: (line: string) => void } = {}
-): void => {
+): Promise<void> => {
   for (const phase of phases) {
     for (const { remote, variable, writes, removes } of phase) {
       // The value before the pointer: the app never points at a slot not yet written.
       for (const write of writes) {
-        setVariable(write.remote.target, write.variable, environment, write.value, write)
+        await setVariable(write.remote.target, write.variable, environment, write.value, {
+          sensitive: write.sensitive,
+          existing: write.remote.existing.get(write.variable),
+        })
       }
-      for (const name of removes) removeVariable(remote.target, name, environment)
+      for (const name of removes) {
+        const existing = remote.existing.get(name)
+        if (existing) await removeVariable(remote.target, existing)
+      }
       onProgress?.(`${remote.target.project}  ${variable}  rotated`)
     }
     if (environment !== 'production' || !shouldRedeploy) continue
     for (const remote of new Set(phase.map((rotation) => rotation.remote))) {
-      const live = productionDeployment(remote.target)
+      const live = await productionDeployment(remote.target)
       if (!live) {
         onProgress?.(`${remote.target.project}  nothing in production to redeploy`)
         continue
       }
       onProgress?.(`${remote.target.project}  redeploying production…`)
-      const url = redeploy(remote.target, live.id)
+      const url = await redeploy(remote.target, live.id)
       onProgress?.(`${remote.target.project}  ${url || 'redeployed'}`)
     }
   }
@@ -652,9 +661,10 @@ export const planPreviewMigrations = (remotes: Remote[]): PreviewMigrations[] =>
       return { remote, exists, shared: [...shared] }
     })
 
-export const applyPreviewMigrations = (plan: PreviewMigrations[], on: boolean): void => {
-  for (const { remote, exists } of plan) {
-    if (on) setVariable(remote.target, MIGRATE_VARIABLE, 'preview', 'build', { sensitive: false, exists })
-    else if (exists) removeVariable(remote.target, MIGRATE_VARIABLE, 'preview')
+export const applyPreviewMigrations = async (plan: PreviewMigrations[], on: boolean): Promise<void> => {
+  for (const { remote } of plan) {
+    const existing = remote.existing.get(MIGRATE_VARIABLE)
+    if (on) await setVariable(remote.target, MIGRATE_VARIABLE, 'preview', 'build', { sensitive: false, existing })
+    else if (existing) await removeVariable(remote.target, existing)
   }
 }

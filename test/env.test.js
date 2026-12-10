@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 import { execFile, execFileSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
@@ -107,88 +108,115 @@ const distribution = ({ monolith }) => {
 }
 
 /**
- * A stand-in for the Vercel CLI: projects' variables in a JSON file, and every
- * call it was given in a log.
+ * A stand-in for Vercel's REST API, served from this process: projects'
+ * variables by environment, and every call it was given in a log. Like Vercel,
+ * it never shows a sensitive value, lists an encrypted one as its ciphertext,
+ * and says when each variable was set; `policy: 'sensitive'` stores everything
+ * sensitive, as a team policy does. `env` is what points fg-dist at it.
  */
-/**
- * A stand-in for the Vercel CLI: projects' variables in a JSON file, and every
- * call it was given in a log. Like Vercel, it never shows a sensitive value, and
- * says when each variable was set; `policy: 'sensitive'` stores everything
- * sensitive, as a team policy does.
- */
-const fakeVercel = (projects = {}, { policy } = {}) => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'vercel-'))
-  const state = path.join(dir, 'state.json')
-  json(state, { projects, policy, clock: 1, log: [], deployed: {} })
-  const bin = path.join(dir, 'vercel')
-  writeFileSync(
-    bin,
-    `#!/usr/bin/env node
-const fs = require('node:fs')
-const state = JSON.parse(fs.readFileSync(${JSON.stringify(state)}, 'utf8'))
-const args = process.argv.slice(2)
-const flag = (name) => { const i = args.indexOf(name); return i === -1 ? undefined : args[i + 1] }
-const stdin = () => { try { return fs.readFileSync(0, 'utf8') } catch { return '' } }
-// Like Vercel: an encrypted variable is listed as its ciphertext, never its value.
-const cipher = (value) => 'eyJ2IjoidjIi' + Buffer.from(value).toString('base64url').padEnd(960, 'x')
-state.log.push(args.filter((arg) => !arg.startsWith('--')).join(' '))
-const save = () => fs.writeFileSync(${JSON.stringify(state)}, JSON.stringify(state, null, 2))
-const project = () => (state.projects[flag('--project')] ??= {})
-const [command, sub, name, environment] = args
-if (command === 'env' && sub === 'list') {
-  const envs = Object.entries(project()).flatMap(([key, targets]) =>
-    targets[name] ? [{ key, value: targets[name].sensitive ? undefined : targets[name].plain ? targets[name].value : cipher(targets[name].value), type: targets[name].sensitive ? 'sensitive' : targets[name].plain ? 'plain' : 'encrypted', target: targets[name].shared ?? [name], updatedAt: targets[name].updatedAt }] : [])
-  process.stdout.write(JSON.stringify({ envs }))
-} else if (command === 'env' && (sub === 'add' || sub === 'update')) {
-  const variable = (project()[name] ??= {})
-  if (sub === 'add' && variable[environment]) { process.stderr.write('exists'); process.exit(1) }
-  if (sub === 'update' && !variable[environment]) { process.stderr.write('missing'); process.exit(1) }
-  const forced = state.policy === 'sensitive' && environment !== 'development'
-  // Like Vercel: an update keeps what it was unless told it is sensitive now.
-  const sensitive = forced || args.includes('--sensitive') || (sub === 'update' && variable[environment].sensitive)
-  variable[environment] = { value: stdin(), sensitive, updatedAt: state.clock++ }
-} else if (command === 'env' && sub === 'remove') {
-  delete project()[name]?.[environment]
-} else if (command === 'api' && sub.startsWith('/v9/projects/')) {
-  const id = decodeURIComponent(sub.split('/').pop())
-  process.stdout.write(JSON.stringify({ targets: state.deployed[id] === undefined ? {} : { production: { id: 'dpl_' + id } } }))
-} else if (command === 'api' && sub.startsWith('/v13/deployments/dpl_')) {
-  process.stdout.write(JSON.stringify({ createdAt: state.deployed[decodeURIComponent(sub.split('/').pop()).slice(4)] }))
-} else if (command === 'redeploy') {
-  const id = sub.slice(4)
-  if (state.failing === id) { process.stderr.write('build failed'); process.exit(1) }
-  state.deployed[id] = state.clock++
-  process.stdout.write('https://' + sub + '.vercel.app')
-} else { process.stderr.write('unexpected: ' + args.join(' ')); process.exit(1) }
-save()
-`
-  )
-  chmodSync(bin, 0o755)
-  const read = () => JSON.parse(readFileSync(state, 'utf8'))
-  const change = (update) => {
-    const current = read()
-    update(current)
-    json(state, current)
+const fakeVercel = async (projects = {}, { policy } = {}) => {
+  const state = { projects: structuredClone(projects), policy, clock: 1, log: [], deployed: {}, redeploys: {}, teams: [] }
+  const cipher = (value) => 'eyJ2IjoidjIi' + Buffer.from(value).toString('base64url').padEnd(960, 'x')
+  const project = (name) => (state.projects[name] ??= {})
+  const reply = (response, status, body) => {
+    response.writeHead(status, { 'content-type': 'application/json' })
+    response.end(JSON.stringify(body))
   }
+  const server = createServer(async (request, response) => {
+    let text = ''
+    for await (const chunk of request) text += chunk
+    const body = text ? JSON.parse(text) : undefined
+    const url = new URL(request.url, 'http://fake')
+    state.teams.push(url.searchParams.get('teamId') ?? url.searchParams.get('slug'))
+    if (request.headers.authorization !== 'Bearer test-token') return reply(response, 403, { error: { message: 'Not authorized' } })
+    const parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent)
+    const [version, kind, name, sub, id] = parts
+    if (kind === 'projects' && sub === 'env' && request.method === 'GET') {
+      state.log.push(`env list ${name}`)
+      const envs = Object.entries(project(name)).flatMap(([key, targets]) =>
+        Object.entries(targets).map(([environment, record]) => ({
+          id: `${key}:${environment}`,
+          key,
+          value: record.sensitive ? undefined : record.plain ? record.value : cipher(record.value),
+          type: record.sensitive ? 'sensitive' : record.plain ? 'plain' : 'encrypted',
+          target: record.shared ?? [environment],
+          updatedAt: record.updatedAt,
+        }))
+      )
+      return reply(response, 200, { envs })
+    }
+    if (kind === 'projects' && sub === 'env' && request.method === 'POST') {
+      const [environment] = body.target
+      state.log.push(`env add ${body.key} ${environment} ${name}`)
+      const variable = (project(name)[body.key] ??= {})
+      if (variable[environment]) return reply(response, 400, { error: { message: 'exists' } })
+      const sensitive = (state.policy === 'sensitive' && environment !== 'development') || body.type === 'sensitive'
+      variable[environment] = { value: body.value, sensitive, updatedAt: state.clock++ }
+      return reply(response, 201, { created: { id: `${body.key}:${environment}` } })
+    }
+    if (kind === 'projects' && sub === 'env' && (request.method === 'PATCH' || request.method === 'DELETE')) {
+      const [key, environment] = id.split(':')
+      const variable = project(name)[key]
+      if (!variable?.[environment]) return reply(response, 404, { error: { message: 'missing' } })
+      if (request.method === 'DELETE') {
+        state.log.push(`env remove ${key} ${environment} ${name}`)
+        delete variable[environment]
+        return reply(response, 200, {})
+      }
+      state.log.push(`env update ${key} ${environment} ${name}`)
+      // Like Vercel: an update keeps what it was unless told it is sensitive now.
+      const sensitive =
+        (state.policy === 'sensitive' && environment !== 'development') || body.type === 'sensitive' || variable[environment].sensitive
+      variable[environment] = { value: body.value, sensitive, updatedAt: state.clock++ }
+      return reply(response, 200, {})
+    }
+    if (kind === 'projects' && request.method === 'GET') {
+      return reply(response, 200, { targets: state.deployed[name] === undefined ? {} : { production: { id: `dpl_${name}` } } })
+    }
+    if (kind === 'deployments' && request.method === 'POST') {
+      state.log.push(`redeploy ${body.deploymentId}`)
+      const of = body.deploymentId.slice(4)
+      const made = `dpl_made_${state.clock}`
+      if (state.failing === of) {
+        state.redeploys[made] = { readyState: 'ERROR' }
+      } else {
+        state.deployed[of] = state.clock++
+        state.redeploys[made] = { readyState: 'READY', url: `${made}.vercel.app` }
+      }
+      return reply(response, 200, { id: made, readyState: 'QUEUED' })
+    }
+    if (kind === 'deployments' && request.method === 'GET') {
+      if (state.redeploys[name]) return reply(response, 200, { id: name, ...state.redeploys[name] })
+      return reply(response, 200, { createdAt: state.deployed[name.slice(4)] })
+    }
+    reply(response, 400, { error: { message: `unexpected: ${request.method} ${url.pathname}` } })
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  // Answering only while a test waits on the CLI: never what keeps the process up.
+  server.unref()
+  const read = () => structuredClone(state)
   return {
-    bin,
+    env: {
+      VERCEL_API_URL: `http://127.0.0.1:${server.address().port}`,
+      VERCEL_TOKEN: 'test-token',
+      FG_VERCEL_POLL_MS: '10',
+    },
     read,
     /** Production made now, with the variables as they are, in every project or these. */
-    deploy: (...only) =>
-      change((current) => {
-        for (const project of only.length > 0 ? only : Object.keys(current.projects)) current.deployed[project] = current.clock++
-      }),
+    deploy: (...only) => {
+      for (const name of only.length > 0 ? only : Object.keys(state.projects)) state.deployed[name] = state.clock++
+    },
     /** A project whose redeploys fail, or none. */
-    failing: (project) => change((current) => (current.failing = project)),
+    failing: (name) => (state.failing = name),
     // What the test can see and the tool never can.
-    value: (project, key, environment = 'production') => read().projects[project]?.[key]?.[environment],
-    /** A secret's values as the app reads them, newest first. */
-    secret: (project, name, environment = 'production') =>
+    value: (name, key, environment = 'production') => structuredClone(state.projects[name]?.[key]?.[environment]),
+    /** A secret's values as the app reads it, newest first. */
+    secret: (name, key, environment = 'production') =>
       secretValues(
-        name,
+        key,
         Object.fromEntries(
-          Object.entries(read().projects[project] ?? {}).flatMap(([key, targets]) =>
-            targets[environment] ? [[key, targets[environment].value]] : []
+          Object.entries(state.projects[name] ?? {}).flatMap(([variable, targets]) =>
+            targets[environment] ? [[variable, targets[environment].value]] : []
           )
         )
       ),
@@ -352,8 +380,8 @@ describe('the build', () => {
 describe('setting up Vercel', () => {
   test('generates the secrets into their first slot, sensitive, and says what it cannot know', async () => {
     const root = distribution({ monolith: false })
-    const vercel = fakeVercel()
-    const result = await fgDist(root, ['env', 'setup'], { VERCEL_CLI: vercel.bin })
+    const vercel = await fakeVercel()
+    const result = await fgDist(root, ['env', 'setup'], vercel.env)
     assert.equal(result.status, 1, result.stderr)
 
     const slot = vercel.value('acme-id', 'ACME_ID_SERVICE_MEMBERS_SECRET_A')
@@ -373,18 +401,18 @@ describe('setting up Vercel', () => {
 
   test('leaves the secrets it set alone when run again, and rotates into the other slot', async () => {
     const root = distribution({ monolith: true })
-    const vercel = fakeVercel()
+    const vercel = await fakeVercel()
     const production = ['env', 'setup', '--environment', 'production']
-    await fgDist(root, production, { VERCEL_CLI: vercel.bin })
+    await fgDist(root, production, vercel.env)
     const set = vercel.secret('acme-core', 'ACME_MEMBERS_SECRET')
     assert.equal(set.length, 1)
     // the pointers are listed encrypted, so which slot is in use is the newest set
-    const again = await fgDist(root, production, { VERCEL_CLI: vercel.bin })
+    const again = await fgDist(root, production, vercel.env)
     assert.doesNotMatch(again.stdout, /ACME_MEMBERS_SECRET/)
     assert.deepEqual(vercel.secret('acme-core', 'ACME_MEMBERS_SECRET'), set)
 
     vercel.deploy()
-    const rotated = await fgDist(root, ['env', 'rotate', '--yes'], { VERCEL_CLI: vercel.bin })
+    const rotated = await fgDist(root, ['env', 'rotate', '--yes'], vercel.env)
     assert.equal(rotated.status, 0, rotated.stderr)
     const [now, before] = vercel.secret('acme-core', 'ACME_MEMBERS_SECRET')
     assert.equal(before, set[0])
@@ -393,19 +421,19 @@ describe('setting up Vercel', () => {
 
   test('sets up production and previews, each with values of its own, unless told one', async () => {
     const root = distribution({ monolith: true })
-    const vercel = fakeVercel()
-    const result = await fgDist(root, ['env', 'setup'], { VERCEL_CLI: vercel.bin })
+    const vercel = await fakeVercel()
+    const result = await fgDist(root, ['env', 'setup'], vercel.env)
     assert.match(result.stderr, /acme-core {2}ACME_ID_SMTP_URL \(preview\): nothing to set it to/)
     const [production] = vercel.secret('acme-core', 'ACME_MEMBERS_SECRET')
     const [preview] = vercel.secret('acme-core', 'ACME_MEMBERS_SECRET', 'preview')
     assert.ok(production && preview && production !== preview)
 
-    const check = await fgDist(root, ['env', 'check'], { VERCEL_CLI: vercel.bin })
+    const check = await fgDist(root, ['env', 'check'], vercel.env)
     assert.match(check.stderr, /missing what a production deployment needs/)
     assert.match(check.stderr, /missing what a preview deployment needs/)
 
-    const only = fakeVercel()
-    await fgDist(root, ['env', 'setup', '--environment', 'preview'], { VERCEL_CLI: only.bin })
+    const only = await fakeVercel()
+    await fgDist(root, ['env', 'setup', '--environment', 'preview'], only.env)
     assert.deepEqual(only.secret('acme-core', 'ACME_MEMBERS_SECRET'), [])
     assert.equal(only.secret('acme-core', 'ACME_MEMBERS_SECRET', 'preview').length, 1)
   })
@@ -421,8 +449,8 @@ describe('setting up Vercel', () => {
     })
     assert.match(check.stderr, /ACME_MEMBERS_SECRET {2}\(@acme\/members\)/)
 
-    const vercel = fakeVercel(stranded)
-    const setup = await fgDist(root, ['env', 'setup'], { VERCEL_CLI: vercel.bin })
+    const vercel = await fakeVercel(stranded)
+    const setup = await fgDist(root, ['env', 'setup'], vercel.env)
     // unresolved only for what it cannot know, and nothing it tried failed
     assert.doesNotMatch(setup.stderr, /failed/)
     // over the value nothing pointed at, which is not kept as one before it
@@ -434,13 +462,13 @@ describe('setting up Vercel', () => {
 
   test('fills in a shared secret one side has by moving both to a new one, reading neither', async () => {
     const root = distribution({ monolith: false })
-    const vercel = fakeVercel({
+    const vercel = await fakeVercel({
       'acme-id': {
         ACME_ID_SERVICE_MEMBERS_SECRET_A: { production: { value: 'unseen', sensitive: true, updatedAt: 0 } },
         ACME_ID_SERVICE_MEMBERS_ROTATION: { production: { value: 'A', sensitive: false, updatedAt: 0 } },
       },
     })
-    await fgDist(root, ['env', 'setup'], { VERCEL_CLI: vercel.bin })
+    await fgDist(root, ['env', 'setup'], vercel.env)
     const [fresh, kept] = vercel.secret('acme-id', 'ACME_ID_SERVICE_MEMBERS_SECRET')
     // id takes the new one and still accepts what it had; members sends the new one
     assert.equal(kept, 'unseen')
@@ -450,10 +478,10 @@ describe('setting up Vercel', () => {
 
   test('leaves a slot of a tied name alone in a project it is not declared for', async () => {
     const root = distribution({ monolith: false })
-    const vercel = fakeVercel({
+    const vercel = await fakeVercel({
       'acme-members': { ACME_ID_SERVICE_MEMBERS_SECRET_A: { production: { value: 'stale', sensitive: true, updatedAt: 0 } } },
     })
-    await fgDist(root, ['env', 'setup'], { VERCEL_CLI: vercel.bin })
+    await fgDist(root, ['env', 'setup'], vercel.env)
     assert.equal(vercel.value('acme-members', 'ACME_ID_SERVICE_MEMBERS_SECRET_A').value, 'stale')
     assert.equal(vercel.value('acme-members', 'ACME_ID_SERVICE_MEMBERS_ROTATION'), undefined)
     const [value] = vercel.secret('acme-id', 'ACME_ID_SERVICE_MEMBERS_SECRET')
@@ -463,10 +491,10 @@ describe('setting up Vercel', () => {
   test('sets a variable that is there but empty, rather than add it again', async () => {
     const root = distribution({ monolith: false })
     // only a plain variable is listed with its value: an encrypted one, empty or not, is set
-    const vercel = fakeVercel({
+    const vercel = await fakeVercel({
       'acme-id': { ACME_ID_SERVICE_MEMBERS_CLAIMS: { production: { value: '', sensitive: false, plain: true, updatedAt: 0 } } },
     })
-    const result = await fgDist(root, ['env', 'setup'], { VERCEL_CLI: vercel.bin })
+    const result = await fgDist(root, ['env', 'setup'], vercel.env)
     assert.doesNotMatch(result.stderr, /failed/)
     assert.equal(vercel.value('acme-id', 'ACME_ID_SERVICE_MEMBERS_CLAIMS').value, 'membership')
   })
@@ -479,17 +507,17 @@ describe('setting up Vercel', () => {
     id.fairgarden.env.ACME_MEMBERS_SECRET = MEMBERS.fairgarden.env.ACME_MEMBERS_SECRET
     json(idManifest, id)
     const set = (value, updatedAt) => ({ production: { value, sensitive: true, updatedAt } })
-    const vercel = fakeVercel({
+    const vercel = await fakeVercel({
       'acme-members': { ACME_MEMBERS_SECRET_A: set('members-own', 1), ACME_MEMBERS_ROTATION: set('A', 1) },
     })
-    await fgDist(root, ['env', 'setup'], { VERCEL_CLI: vercel.bin })
+    await fgDist(root, ['env', 'setup'], vercel.env)
     // members' is left as it was; id gets one of its own
     assert.deepEqual(vercel.secret('acme-members', 'ACME_MEMBERS_SECRET'), ['members-own'])
     const [idOwn] = vercel.secret('acme-id', 'ACME_MEMBERS_SECRET')
     assert.ok(idOwn && idOwn !== 'members-own')
 
     vercel.deploy()
-    const result = await fgDist(root, ['env', 'rotate', '--yes', 'ACME_MEMBERS_SECRET'], { VERCEL_CLI: vercel.bin })
+    const result = await fgDist(root, ['env', 'rotate', '--yes', 'ACME_MEMBERS_SECRET'], vercel.env)
     assert.equal(result.status, 0, result.stderr)
     const [idNow, idBefore] = vercel.secret('acme-id', 'ACME_MEMBERS_SECRET')
     const [membersNow, membersBefore] = vercel.secret('acme-members', 'ACME_MEMBERS_SECRET')
@@ -501,10 +529,10 @@ describe('setting up Vercel', () => {
   test('moves a tied secret with its group once, however many of the group were missing', async () => {
     const root = distribution({ monolith: false })
     // members has a slot nothing points at; id has nothing at all
-    const vercel = fakeVercel({
+    const vercel = await fakeVercel({
       'acme-members': { ACME_MEMBERS_CLIENT_SECRET_A: { production: { value: 'x', sensitive: true, updatedAt: 0 } } },
     })
-    const result = await fgDist(root, ['env', 'setup'], { VERCEL_CLI: vercel.bin })
+    const result = await fgDist(root, ['env', 'setup'], vercel.env)
     assert.doesNotMatch(result.stderr, /failed/)
     const log = vercel.read().log
     assert.equal(log.filter((line) => line.startsWith('env add ACME_MEMBERS_CLIENT_ROTATION production ')).length, 1)
@@ -517,15 +545,17 @@ describe('setting up Vercel', () => {
     const manifest = path.join(root, 'package.json')
     json(manifest, { name: '@acme/core' })
     const before = readFileSync(manifest, 'utf8')
-    const vercel = fakeVercel()
-    const saved = process.env.VERCEL_CLI
-    process.env.VERCEL_CLI = vercel.bin
+    const vercel = await fakeVercel()
+    const saved = Object.fromEntries(Object.keys(vercel.env).map((key) => [key, process.env[key]]))
+    Object.assign(process.env, vercel.env)
     try {
       const [remote] = await remotesOf(root, 'production', { project: async () => 'acme-core', save: false })
       assert.equal(remote.target.project, 'acme-core')
     } finally {
-      if (saved === undefined) delete process.env.VERCEL_CLI
-      else process.env.VERCEL_CLI = saved
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
     }
     assert.equal(readFileSync(manifest, 'utf8'), before)
   })
@@ -587,8 +617,8 @@ describe('what an app may declare', () => {
 describe('rotating', () => {
   const setUp = async (monolith, options) => {
     const root = distribution({ monolith })
-    const vercel = fakeVercel({}, options)
-    await fgDist(root, ['env', 'setup'], { VERCEL_CLI: vercel.bin })
+    const vercel = await fakeVercel({}, options)
+    await fgDist(root, ['env', 'setup'], vercel.env)
     vercel.deploy()
     vercel.before = vercel.read()
     return { root, vercel }
@@ -597,7 +627,7 @@ describe('rotating', () => {
   test('checks before it sends, and never reads a secret to do it', async () => {
     const { root, vercel } = await setUp(false)
     const [old] = vercel.secret('acme-id', 'ACME_ID_SERVICE_MEMBERS_SECRET')
-    const result = await fgDist(root, ['env', 'rotate', '--yes'], { VERCEL_CLI: vercel.bin })
+    const result = await fgDist(root, ['env', 'rotate', '--yes'], vercel.env)
     assert.equal(result.status, 0, result.stderr)
 
     // id checks the new one and the old; members sends the new one
@@ -626,9 +656,9 @@ describe('rotating', () => {
 
   test('keeps one value before the new one, and drops the rest', async () => {
     const { root, vercel } = await setUp(true)
-    await fgDist(root, ['env', 'rotate', '--yes'], { VERCEL_CLI: vercel.bin })
+    await fgDist(root, ['env', 'rotate', '--yes'], vercel.env)
     const second = vercel.secret('acme-core', 'ACME_MEMBERS_SECRET')
-    await fgDist(root, ['env', 'rotate', '--yes'], { VERCEL_CLI: vercel.bin })
+    await fgDist(root, ['env', 'rotate', '--yes'], vercel.env)
     const third = vercel.secret('acme-core', 'ACME_MEMBERS_SECRET')
     assert.equal(third.length, 2)
     assert.equal(third[1], second[0])
@@ -639,7 +669,7 @@ describe('rotating', () => {
     const { root, vercel } = await setUp(true, { policy: 'sensitive' })
     assert.equal(vercel.value('acme-core', 'ACME_MEMBERS_ROTATION').sensitive, true)
     for (const expected of ['B', 'A', 'B']) {
-      const result = await fgDist(root, ['env', 'rotate', '--yes'], { VERCEL_CLI: vercel.bin })
+      const result = await fgDist(root, ['env', 'rotate', '--yes'], vercel.env)
       assert.equal(result.status, 0, result.stderr)
       assert.equal(vercel.value('acme-core', 'ACME_MEMBERS_ROTATION').value, expected)
       assert.equal(vercel.secret('acme-core', 'ACME_MEMBERS_SECRET').length, 2)
@@ -653,9 +683,9 @@ describe('rotating', () => {
     const id = JSON.parse(readFileSync(idManifest, 'utf8'))
     id.fairgarden.env.ACME_MEMBERS_SECRET = MEMBERS.fairgarden.env.ACME_MEMBERS_SECRET
     json(idManifest, id)
-    const vercel = fakeVercel()
-    await fgDist(root, ['env', 'setup'], { VERCEL_CLI: vercel.bin })
-    const result = await fgDist(root, ['env', 'rotate', '--yes', '--no-redeploy'], { VERCEL_CLI: vercel.bin })
+    const vercel = await fakeVercel()
+    await fgDist(root, ['env', 'setup'], vercel.env)
+    const result = await fgDist(root, ['env', 'rotate', '--yes', '--no-redeploy'], vercel.env)
     assert.equal(result.status, 0, result.stderr)
     assert.equal(result.stdout.match(/ACME_MEMBERS_SECRET {2}rotated/g).length, 1)
   })
@@ -664,35 +694,35 @@ describe('rotating', () => {
     const root = distribution({ monolith: true })
     // as an earlier fg-dist left them: readable
     const readable = (value, updatedAt) => ({ production: { value, sensitive: false, updatedAt } })
-    const vercel = fakeVercel({
+    const vercel = await fakeVercel({
       'acme-core': {
         ACME_MEMBERS_SECRET_A: readable('now', 2),
         ACME_MEMBERS_SECRET_B: readable('before', 1),
         ACME_MEMBERS_ROTATION: readable('A', 2),
       },
     })
-    await fgDist(root, ['env', 'rotate', '--yes', '--no-redeploy', 'ACME_MEMBERS_SECRET'], { VERCEL_CLI: vercel.bin })
+    await fgDist(root, ['env', 'rotate', '--yes', '--no-redeploy', 'ACME_MEMBERS_SECRET'], vercel.env)
     assert.equal(vercel.value('acme-core', 'ACME_MEMBERS_SECRET_B').sensitive, true)
     assert.equal(vercel.value('acme-core', 'ACME_MEMBERS_ROTATION').value, 'B')
   })
 
   test('takes a secret set by hand into its slots, keeping it for one rotation', async () => {
     const root = distribution({ monolith: true })
-    const vercel = fakeVercel({
+    const vercel = await fakeVercel({
       'acme-core': { ACME_MEMBERS_SECRET: { production: { value: 'by-hand', sensitive: true, updatedAt: 0 } } },
     })
-    await fgDist(root, ['env', 'rotate', '--yes', '--no-redeploy', 'ACME_MEMBERS_SECRET'], { VERCEL_CLI: vercel.bin })
+    await fgDist(root, ['env', 'rotate', '--yes', '--no-redeploy', 'ACME_MEMBERS_SECRET'], vercel.env)
     const first = vercel.secret('acme-core', 'ACME_MEMBERS_SECRET')
     assert.equal(first.length, 2)
     assert.equal(first[1], 'by-hand')
-    await fgDist(root, ['env', 'rotate', '--yes', '--no-redeploy', 'ACME_MEMBERS_SECRET'], { VERCEL_CLI: vercel.bin })
+    await fgDist(root, ['env', 'rotate', '--yes', '--no-redeploy', 'ACME_MEMBERS_SECRET'], vercel.env)
     assert.equal(vercel.value('acme-core', 'ACME_MEMBERS_SECRET'), undefined)
     assert.ok(!vercel.secret('acme-core', 'ACME_MEMBERS_SECRET').includes('by-hand'))
   })
 
   test('rotates nothing it is told to that is not a rotated secret', async () => {
     const { root, vercel } = await setUp(true)
-    const result = await fgDist(root, ['env', 'rotate', '--yes', 'ACME_MEMBERS_SECRETS'], { VERCEL_CLI: vercel.bin })
+    const result = await fgDist(root, ['env', 'rotate', '--yes', 'ACME_MEMBERS_SECRETS'], vercel.env)
     assert.equal(result.status, 1)
     assert.match(result.stderr, /Nothing declares ACME_MEMBERS_SECRETS as a rotated secret\. What is: ACME_MEMBERS_SECRET,/)
     assert.deepEqual(vercel.read().projects, vercel.before.projects)
@@ -706,11 +736,11 @@ describe('rotating', () => {
     delete members.fairgarden.env.ACME_MEMBERS_CLIENT_SECRET.sameAs
     members.fairgarden.env.ACME_ID_SERVICE_MEMBERS_SECRET.sameAs = 'ACME_MEMBERS_CLIENT_SECRET'
     json(manifest, members)
-    const vercel = fakeVercel()
-    await fgDist(root, ['env', 'setup'], { VERCEL_CLI: vercel.bin })
+    const vercel = await fakeVercel()
+    await fgDist(root, ['env', 'setup'], vercel.env)
     vercel.deploy()
     const before = vercel.read().log.length
-    assert.equal((await fgDist(root, ['env', 'rotate', '--yes'], { VERCEL_CLI: vercel.bin })).status, 0)
+    assert.equal((await fgDist(root, ['env', 'rotate', '--yes'], vercel.env)).status, 0)
     const log = vercel.read().log.slice(before)
     const at = (entry) => log.findIndex((line) => line.startsWith(entry))
     assert.ok(at('redeploy dpl_acme-id') !== -1 && at('redeploy dpl_acme-id') < at('env add ACME_MEMBERS_CLIENT_SECRET_B'))
@@ -720,7 +750,7 @@ describe('rotating', () => {
     const root = distribution({ monolith: false })
     const set = (value, updatedAt, sensitive = true) => ({ production: { value, sensitive, updatedAt } })
     // id took a new value into B and was redeployed; members never got it, and still sends A
-    const vercel = fakeVercel({
+    const vercel = await fakeVercel({
       'acme-id': {
         ACME_ID_SERVICE_MEMBERS_SECRET_A: set('sent', 1),
         ACME_ID_SERVICE_MEMBERS_SECRET_B: set('unsent', 3),
@@ -731,7 +761,7 @@ describe('rotating', () => {
         ACME_MEMBERS_CLIENT_ROTATION: set('A', 1, false),
       },
     })
-    const result = await fgDist(root, ['env', 'rotate', '--yes', 'ACME_ID_SERVICE_MEMBERS_SECRET'], { VERCEL_CLI: vercel.bin })
+    const result = await fgDist(root, ['env', 'rotate', '--yes', 'ACME_ID_SERVICE_MEMBERS_SECRET'], vercel.env)
     assert.equal(result.status, 0, result.stderr)
     // id still accepts what members was sending while the new value reached it
     const [fresh, kept] = vercel.secret('acme-id', 'ACME_ID_SERVICE_MEMBERS_SECRET')
@@ -743,11 +773,11 @@ describe('rotating', () => {
     const { root, vercel } = await setUp(false)
     // members takes its new value, and its redeploy fails: production still sends the old one
     vercel.failing('acme-members')
-    assert.equal((await fgDist(root, ['env', 'rotate', '--yes'], { VERCEL_CLI: vercel.bin })).status, 1)
+    assert.equal((await fgDist(root, ['env', 'rotate', '--yes'], vercel.env)).status, 1)
     vercel.failing(undefined)
 
     const before = vercel.read().log.length
-    const result = await fgDist(root, ['env', 'rotate', '--yes'], { VERCEL_CLI: vercel.bin })
+    const result = await fgDist(root, ['env', 'rotate', '--yes'], vercel.env)
     assert.equal(result.status, 0, result.stderr)
     assert.match(result.stdout, /redeployed first:\n {2}acme-members {2}ACME_MEMBERS_SECRET, ACME_MEMBERS_CLIENT_SECRET\n/)
     const log = vercel.read().log.slice(before)
@@ -759,9 +789,9 @@ describe('rotating', () => {
 
   test('without redeploying, will not rotate what production has not caught up with', async () => {
     const { root, vercel } = await setUp(true)
-    assert.equal((await fgDist(root, ['env', 'rotate', '--yes', '--no-redeploy'], { VERCEL_CLI: vercel.bin })).status, 0)
+    assert.equal((await fgDist(root, ['env', 'rotate', '--yes', '--no-redeploy'], vercel.env)).status, 0)
     const rotated = vercel.read().projects
-    const result = await fgDist(root, ['env', 'rotate', '--yes', '--no-redeploy'], { VERCEL_CLI: vercel.bin })
+    const result = await fgDist(root, ['env', 'rotate', '--yes', '--no-redeploy'], vercel.env)
     assert.equal(result.status, 1)
     assert.match(result.stderr, /Production in acme-core was made before its secrets last changed[\s\S]*Redeploy it first/)
     assert.deepEqual(vercel.read().projects, rotated)
@@ -844,13 +874,13 @@ describe('rotating', () => {
     const root = distribution({ monolith: true })
     // as a setup that stopped between the slot and its pointer leaves it, beside the value in use
     const set = (value, updatedAt) => ({ production: { value, sensitive: true, updatedAt } })
-    const vercel = fakeVercel({ 'acme-core': { ACME_MEMBERS_SECRET: set('by-hand', 0), ACME_MEMBERS_SECRET_A: set('stranded', 1) } })
-    await fgDist(root, ['env', 'rotate', '--yes', 'ACME_MEMBERS_SECRET'], { VERCEL_CLI: vercel.bin })
+    const vercel = await fakeVercel({ 'acme-core': { ACME_MEMBERS_SECRET: set('by-hand', 0), ACME_MEMBERS_SECRET_A: set('stranded', 1) } })
+    await fgDist(root, ['env', 'rotate', '--yes', 'ACME_MEMBERS_SECRET'], vercel.env)
     const [, before, ...rest] = vercel.secret('acme-core', 'ACME_MEMBERS_SECRET')
     // what is accepted beside the new value is what was in use, and nothing nobody used
     assert.equal(before, 'by-hand')
     assert.deepEqual(rest, [])
-    await fgDist(root, ['env', 'rotate', '--yes', 'ACME_MEMBERS_SECRET'], { VERCEL_CLI: vercel.bin })
+    await fgDist(root, ['env', 'rotate', '--yes', 'ACME_MEMBERS_SECRET'], vercel.env)
     assert.equal(vercel.value('acme-core', 'ACME_MEMBERS_SECRET'), undefined)
   })
 
@@ -869,12 +899,12 @@ describe('rotating', () => {
   test('will not change or remove a variable set for other environments too', async () => {
     const root = distribution({ monolith: true })
     // as the dashboard adds one by default: a record for production and preview at once
-    const vercel = fakeVercel({
+    const vercel = await fakeVercel({
       'acme-core': {
         ACME_MEMBERS_SECRET: { production: { value: 'by-hand', sensitive: true, updatedAt: 0, shared: ['production', 'preview'] } },
       },
     })
-    const result = await fgDist(root, ['env', 'rotate', '--yes', 'ACME_MEMBERS_SECRET'], { VERCEL_CLI: vercel.bin })
+    const result = await fgDist(root, ['env', 'rotate', '--yes', 'ACME_MEMBERS_SECRET'], vercel.env)
     assert.equal(result.status, 1)
     assert.match(result.stderr, /ACME_MEMBERS_SECRET in acme-core is one variable for production, preview/)
     assert.equal(vercel.value('acme-core', 'ACME_MEMBERS_SECRET_A'), undefined)
@@ -882,7 +912,7 @@ describe('rotating', () => {
 
   test('asks first, and without anyone to ask, does nothing', async () => {
     const { root, vercel } = await setUp(true)
-    const result = await fgDist(root, ['env', 'rotate'], { VERCEL_CLI: vercel.bin })
+    const result = await fgDist(root, ['env', 'rotate'], vercel.env)
     assert.equal(result.status, 1)
     assert.match(result.stdout, /Pass --yes/)
     assert.deepEqual(vercel.read().projects, vercel.before.projects)
@@ -897,14 +927,14 @@ describe('migrating previews', () => {
 
   test('turns preview migrations on once told each preview has a database of its own, and off', async () => {
     const root = distribution({ monolith: true })
-    const vercel = fakeVercel({ 'acme-core': { DATABASE_URL: both('postgres://db') } })
-    const asked = await fgDist(root, ['env', 'preview-migrations', 'on'], { VERCEL_CLI: vercel.bin })
+    const vercel = await fakeVercel({ 'acme-core': { DATABASE_URL: both('postgres://db') } })
+    const asked = await fgDist(root, ['env', 'preview-migrations', 'on'], vercel.env)
     assert.equal(asked.status, 1)
     assert.match(asked.stdout, /acme-core: DATABASE_URL is one variable for Preview and Production/)
     assert.match(asked.stdout, /Pass --yes/)
     assert.equal(vercel.value('acme-core', 'FG_MIGRATE', 'preview'), undefined)
 
-    const on = await fgDist(root, ['env', 'preview-migrations', 'on', '--yes'], { VERCEL_CLI: vercel.bin })
+    const on = await fgDist(root, ['env', 'preview-migrations', 'on', '--yes'], vercel.env)
     assert.equal(on.status, 0, on.stderr)
     assert.match(on.stdout, /acme-core {2}FG_MIGRATE=build set in Preview/)
     assert.deepEqual(vercel.value('acme-core', 'FG_MIGRATE', 'preview').value, 'build')
@@ -912,17 +942,17 @@ describe('migrating previews', () => {
     // production always migrates, and is left alone
     assert.equal(vercel.value('acme-core', 'FG_MIGRATE'), undefined)
 
-    const off = await fgDist(root, ['env', 'preview-migrations', 'off'], { VERCEL_CLI: vercel.bin })
+    const off = await fgDist(root, ['env', 'preview-migrations', 'off'], vercel.env)
     assert.equal(off.status, 0, off.stderr)
     assert.equal(vercel.value('acme-core', 'FG_MIGRATE', 'preview'), undefined)
-    assert.match((await fgDist(root, ['env', 'preview-migrations', 'off'], { VERCEL_CLI: vercel.bin })).stdout, /do not migrate already/)
+    assert.match((await fgDist(root, ['env', 'preview-migrations', 'off'], vercel.env)).stdout, /do not migrate already/)
   })
 
   test('leaves an FG_MIGRATE that is one variable with production alone', async () => {
     const root = distribution({ monolith: true })
     const record = { value: 'skip', sensitive: false, updatedAt: 0, shared: ['production', 'preview'] }
-    const vercel = fakeVercel({ 'acme-core': { FG_MIGRATE: { production: record, preview: record } } })
-    const result = await fgDist(root, ['env', 'preview-migrations', 'on', '--yes'], { VERCEL_CLI: vercel.bin })
+    const vercel = await fakeVercel({ 'acme-core': { FG_MIGRATE: { production: record, preview: record } } })
+    const result = await fgDist(root, ['env', 'preview-migrations', 'on', '--yes'], vercel.env)
     assert.notEqual(result.status, 0)
     assert.match(result.stderr, /FG_MIGRATE in acme-core is one variable for production, preview/)
     assert.equal(vercel.value('acme-core', 'FG_MIGRATE', 'preview').value, 'skip')
@@ -930,7 +960,7 @@ describe('migrating previews', () => {
 
   test('takes on or off, and nothing else', async () => {
     const root = distribution({ monolith: true })
-    const result = await fgDist(root, ['env', 'preview-migrations'], { VERCEL_CLI: fakeVercel().bin })
+    const result = await fgDist(root, ['env', 'preview-migrations'], (await fakeVercel()).env)
     assert.match(result.stderr, /env preview-migrations takes on or off/)
   })
 })
@@ -951,5 +981,50 @@ describe('slot pointers', () => {
       fairgarden: { env: { ACME_SECRET: rotated, ACME_KEY: rotated } },
     })
     assert.throws(() => envApp(dir), /ACME_KEY, whose slot pointer ACME_ROTATION would be ACME_SECRET's too/)
+  })
+})
+
+describe('signing in to Vercel', () => {
+  /** The CLI's saved login, where `vercel login` keeps it. */
+  const savedLogin = (auth) => {
+    const data = mkdtempSync(path.join(tmpdir(), 'xdg-'))
+    mkdirSync(path.join(data, 'com.vercel.cli'))
+    json(path.join(data, 'com.vercel.cli', 'auth.json'), auth)
+    json(path.join(data, 'com.vercel.cli', 'config.json'), { currentTeam: 'team_current' })
+    return data
+  }
+
+  test("uses the CLI's login, in its current team, where no token is set", async () => {
+    const root = distribution({ monolith: true })
+    const vercel = await fakeVercel()
+    const { VERCEL_TOKEN, ...api } = vercel.env
+    const data = savedLogin({ token: VERCEL_TOKEN, expiresAt: Math.floor(Date.now() / 1000) + 3600 })
+    const result = await fgDist(root, ['env', 'check', '--environment', 'production'], { ...api, XDG_DATA_HOME: data })
+    assert.match(result.stderr, /missing what a production deployment needs/)
+    assert.ok(vercel.read().teams.length > 0 && vercel.read().teams.every((team) => team === 'team_current'))
+  })
+
+  test('has the CLI refresh a login that has expired', async () => {
+    const root = distribution({ monolith: true })
+    const vercel = await fakeVercel()
+    const { VERCEL_TOKEN, ...api } = vercel.env
+    const data = savedLogin({ token: 'stale', expiresAt: 1 })
+    // What `vercel whoami` does with an expired login: refresh it.
+    const cli = path.join(data, 'vercel')
+    writeFileSync(
+      cli,
+      `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(path.join(data, 'com.vercel.cli', 'auth.json'))}, JSON.stringify({ token: ${JSON.stringify(VERCEL_TOKEN)}, expiresAt: ${Math.floor(Date.now() / 1000) + 3600} }))\n`
+    )
+    chmodSync(cli, 0o755)
+    const result = await fgDist(root, ['env', 'check', '--environment', 'production'], { ...api, XDG_DATA_HOME: data, VERCEL_CLI: cli })
+    assert.match(result.stderr, /missing what a production deployment needs/)
+    assert.doesNotMatch(result.stderr, /refused|expired/)
+  })
+
+  test('says how to sign in when nothing is', async () => {
+    const root = distribution({ monolith: true })
+    const { VERCEL_TOKEN, ...api } = (await fakeVercel()).env
+    const result = await fgDist(root, ['env', 'check'], { ...api, XDG_DATA_HOME: mkdtempSync(path.join(tmpdir(), 'xdg-')), HOME: mkdtempSync(path.join(tmpdir(), 'home-')) })
+    assert.match(result.stderr, /Not signed in to Vercel: run `vercel login`, or set VERCEL_TOKEN/)
   })
 })
