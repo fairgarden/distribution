@@ -2,6 +2,7 @@
 
 ## 0.1.0-alpha.8
 
+- **Breaking:** a rotated secret's slot pointer is named without the parts that read as a secret's: `FG_MEMBERS_ROTATION`, not `FG_MEMBERS_SECRET_CURRENT`, which Vercel flagged as a readable secret. The old name is not read: run `pnpm dist env setup` before deploying apps that read the new one ([#15](https://github.com/fairgarden/distribution/pull/15))
 - Update dependencies, among them `@babel/parser` 8, which needs Node 22.18 or later ([#11](https://github.com/fairgarden/distribution/pull/11))
 - A monolith's turbo build caches the `app/` and `pages/` trees `withMonolith` derives: they are gitignored, so a cached build left them out and Vercel could not deploy it ([#12](https://github.com/fairgarden/distribution/pull/12))
 - A module's workspace file sets `verifyDepsBeforeRun: false`, so pnpm 12 does not install the module's own workspace in the middle of a distribution's build ([#12](https://github.com/fairgarden/distribution/pull/12))

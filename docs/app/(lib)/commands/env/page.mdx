@@ -109,7 +109,10 @@ pnpm dist env rotate
 
 A secret is never read back, so rotating cannot keep the old value by reading
 it. A rotated secret has two slots instead, `NAME_A` and `NAME_B`, both
-sensitive, and `NAME_CURRENT` — a letter, and no secret — says which is in use.
+sensitive, and a pointer — a letter, and no secret — says which is in use. The
+pointer is named from the secret without the parts that read as a secret's,
+and `_ROTATION`: `FG_MEMBERS_ROTATION` for `FG_MEMBERS_SECRET`. Named after it,
+it would be a readable variable that looks like a secret, which Vercel flags.
 The app signs and sends with that one and accepts both. Rotating writes a new
 value into the other slot, over the one from two rotations ago, then points at
 it. So a session sealed, or a sign-in begun, just before a rotation still works

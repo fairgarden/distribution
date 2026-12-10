@@ -198,7 +198,7 @@ const targetSlot = (members: Member[]): Slot => {
     throw new Error(
       `${senders.map((member) => `${member.name} in ${member.remote.target.project}`).join(' and ')} send one secret ` +
         'from different slots, so no slot is free in all of them: a rotation stopped between them. Point every ' +
-        "*_CURRENT at the same slot, or remove the group's slots and run setup, which starts it afresh."
+        "*_ROTATION at the same slot, or remove the group's slots and run setup, which starts it afresh."
     )
   }
   const current = sending[0] ?? using(members)[0]
