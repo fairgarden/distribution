@@ -13,8 +13,8 @@
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",
-    "@fairgarden/design": "^0.1.0-alpha.3",
-    "@fairgarden/docs": "^0.13.4",
+    "@fairgarden/design": "^0.1.0-alpha.4",
+    "@fairgarden/docs": "^0.14.0-canary.1",
     "next": "^16.5.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"

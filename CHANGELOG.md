@@ -16,6 +16,7 @@
 - A production build records which database it migrated, and a preview build refuses to migrate that one, failing instead of changing production's schema under it ([#14](https://github.com/fairgarden/distribution/pull/14))
 - A scaffolded monolith and module ignore `.next-*`, the dist dirs of builds given their own with `NEXT_DIST_DIR` ([#14](https://github.com/fairgarden/distribution/pull/14))
 - The workflows it writes install with `--frozen-lockfile` alone, so a module without a lockfile of its own fails CI instead of resolving afresh ([#13](https://github.com/fairgarden/distribution/pull/13))
+- Build the docs on `@fairgarden/design` 0.1.0-alpha.4 ([#17](https://github.com/fairgarden/distribution/pull/17))
 
 ## 0.1.0-alpha.7
 
