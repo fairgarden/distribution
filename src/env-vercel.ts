@@ -381,7 +381,50 @@ const into = (remote: Remote, name: string, { slot, value, following }: Chosen, 
   handOut(remote, name, nextSlot(slot), following),
 ]
 
+/** The two changes made to a project's variables: Vercel's, unless told otherwise. */
+export interface Changes {
+  set: typeof setVariable
+  remove: typeof removeVariable
+}
+const VERCEL: Changes = { set: setVariable, remove: removeVariable }
+
+/** Make one write, as things are by then: what was removed since the listing is added again. */
+const apply = async ({ remote, variable, value, sensitive }: Write, environment: string, vercel: Changes): Promise<void> =>
+  vercel.set(remote.target, variable, environment, value, { sensitive, existing: remote.existing.get(variable) })
+
+/** A variable to remove from a project. */
+interface Removal {
+  remote: Remote
+  variable: string
+}
+
+/** Remove one, if it is there, from the project and from what is known of it. */
+const clear = async ({ remote, variable }: Removal, vercel: Changes): Promise<void> => {
+  const existing = remote.existing.get(variable)
+  if (!existing) return
+  await vercel.remove(remote.target, existing)
+  remote.existing.delete(variable)
+}
+
+/**
+ * What to take out of a group's projects before putting a new value in any:
+ * one handed out to some of them already, in the slot it is to go in. Written
+ * over a project at a time, a run that stopped part way would leave each with
+ * a value there, which is all that can be told of them, and the next rotation
+ * would put them to use though they differ. Gone from all of them first, it is
+ * only there in all of them again once it is alike. One in use is left: it says
+ * where its project has got to. One that nothing shares has nothing to differ
+ * from.
+ */
+const clearing = (members: Member[], slot: Slot): Removal[] =>
+  (members.length > 1 ? members : [])
+    .filter(({ remote, name }) => slotsIn(remote.existing, name).current !== slot)
+    .map(({ remote, name }) => ({ remote, variable: slotVariable(name, slot) }))
+    .filter(({ remote, variable }) => remote.existing.has(variable))
+
 export interface SetupPlan {
+  /** Done before any of the writes: see `clearing`. */
+  clears: Removal[]
   writes: Write[]
   /** What each write is, in words, by variable and project. */
   notes: Array<{ remote: Remote; variable: string; source: string }>
@@ -407,7 +450,7 @@ export const planSetup = async (
   const groups = tiesIn(remotes)
   const rotated = rotatedOf(everyApp(remotes))
   const decided = new Map<string, Chosen>()
-  const plan: SetupPlan = { writes: [], notes: [], unresolved: [] }
+  const plan: SetupPlan = { clears: [], writes: [], notes: [], unresolved: [] }
   // A tied secret moved with its group is not written again as missing.
   const repaired = new Set<string>()
   const key = (remote: Remote, name: string) => `${remote.at}\0${name}`
@@ -433,6 +476,7 @@ export const planSetup = async (
           )
           chosen = choose(targetSlot(already))
           decided.set(shared, chosen)
+          plan.clears.push(...clearing(already, chosen.slot))
           for (const { remote: where, name } of already) {
             // This one is written below, as what was missing.
             if (where === remote && name === variable) continue
@@ -466,16 +510,17 @@ export const planSetup = async (
   return plan
 }
 
-export const applySetup = async (plan: SetupPlan, environment: string): Promise<void> => {
-  for (const { remote, variable, value, sensitive } of plan.writes) {
-    await setVariable(remote.target, variable, environment, value, { sensitive, existing: remote.existing.get(variable) })
-  }
+export const applySetup = async (plan: SetupPlan, environment: string, vercel = VERCEL): Promise<void> => {
+  for (const removal of plan.clears) await clear(removal, vercel)
+  for (const write of plan.writes) await apply(write, environment, vercel)
 }
 
 export interface Rotation {
   remote: Remote
   /** The secret, by its name. */
   variable: string
+  /** Done before any of the writes, in every phase: see `clearing`. */
+  clears: Removal[]
   writes: Write[]
   /** A value set by hand before rotating began, now a rotation old; or one in a slot that nothing ever used. */
   removes: string[]
@@ -622,14 +667,15 @@ export const planRotation = (remotes: Remote[], only: string[] = []): Rotation[]
   )
 
   // One slot, and one set of values, for each group, chosen from all of it.
-  const chosen = new Map<string, Chosen & { waiting: boolean }>()
+  const chosen = new Map<string, Chosen & { waiting: boolean; clears: Removal[] }>()
   for (const { remote, name } of found) {
     const key = shareKey(groups, remote, name)
     if (chosen.has(key)) continue
     const members = found.filter((each) => shareKey(groups, each.remote, each.name) === key)
     const target = targetSlot(members)
     // Alike in all of them, as it is only ever handed out to all at once.
-    chosen.set(key, { ...choose(target), waiting: isWaiting(members, target) })
+    const waiting = isWaiting(members, target)
+    chosen.set(key, { ...choose(target), waiting, clears: waiting ? [] : clearing(members, target) })
   }
 
   for (const { remote, name } of found) {
@@ -640,7 +686,8 @@ export const planRotation = (remotes: Remote[], only: string[] = []): Rotation[]
 
   const phases: Rotation[][] = [[], []]
   for (const { remote, name, verifies } of found) {
-    const { waiting, ...values } = chosen.get(shareKey(groups, remote, name))!
+    const { waiting, clears: ofGroup, ...values } = chosen.get(shareKey(groups, remote, name))!
+    const clears = ofGroup.filter((removal) => removal.remote === remote && removal.variable === slotVariable(name, values.slot))
     const { slot } = values
     // Set by hand before the slots, it was kept alongside them for one
     // rotation; this is the next. Only once something points at a slot: until
@@ -653,7 +700,7 @@ export const planRotation = (remotes: Remote[], only: string[] = []): Rotation[]
     ).filter((variable) => remote.existing.has(variable))
     const alone = waiting || groupOf(name).length === 1
     // What checks a shared secret goes first; every other side of it after.
-    phases[alone || verifies ? 0 : 1].push({ remote, variable: name, writes: into(remote, name, values, waiting), removes, alone })
+    phases[alone || verifies ? 0 : 1].push({ remote, variable: name, clears, writes: into(remote, name, values, waiting), removes, alone })
   }
   // A secret nothing else shares can wait for its deployment's last step:
   // one redeploy then, rather than one for it and another after.
@@ -668,21 +715,18 @@ export const planRotation = (remotes: Remote[], only: string[] = []): Rotation[]
 export const applyRotation = async (
   phases: Rotation[][],
   environment: string,
-  { redeploy: shouldRedeploy = true, onProgress }: { redeploy?: boolean; onProgress?: (line: string) => void } = {}
+  {
+    redeploy: shouldRedeploy = true,
+    onProgress,
+    vercel = VERCEL,
+  }: { redeploy?: boolean; onProgress?: (line: string) => void; vercel?: Changes } = {}
 ): Promise<void> => {
+  for (const { clears } of phases.flat()) for (const removal of clears) await clear(removal, vercel)
   for (const phase of phases) {
     for (const { remote, variable, writes, removes } of phase) {
       // In order: the app never points at a slot not yet written, and which came last says where it has got to.
-      for (const write of writes) {
-        await setVariable(write.remote.target, write.variable, environment, write.value, {
-          sensitive: write.sensitive,
-          existing: write.remote.existing.get(write.variable),
-        })
-      }
-      for (const name of removes) {
-        const existing = remote.existing.get(name)
-        if (existing) await removeVariable(remote.target, existing)
-      }
+      for (const write of writes) await apply(write, environment, vercel)
+      for (const name of removes) await clear({ remote, variable: name }, vercel)
       onProgress?.(`${remote.target.project}  ${variable}  rotated`)
     }
     if (environment !== 'production' || !shouldRedeploy) continue

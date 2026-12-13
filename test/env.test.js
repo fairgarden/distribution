@@ -8,7 +8,7 @@ import path from 'node:path'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import { deploymentAt, distributionDeployments, envApp, missing, requirementsFor } from '../dist/env.js'
-import { assertTies, planCatchUp, planRotation, planSetup, remotesOf } from '../dist/env-vercel.js'
+import { applyRotation, applySetup, assertTies, planCatchUp, planRotation, planSetup, remotesOf } from '../dist/env-vercel.js'
 import { pointerVariable, secretsOf, secretValues } from '../dist/secrets.js'
 import { rotationWorkflow } from '../dist/workflows.js'
 
@@ -899,6 +899,84 @@ describe('rotating', () => {
     at: project,
     target: { project },
     existing: new Map(Object.entries(existing)),
+  })
+
+  test('never has one project send what another does not accept, wherever a setup or a rotation stopped', async () => {
+    const tied = { ...secret, required: 'deployed' }
+    const checks = app('@acme/checks', { KEY: { ...tied, verifies: true } })
+    const sends = app('@acme/sends', { SENT_KEY: { ...tied, sameAs: 'KEY' } })
+    const added = app('@acme/added', { NEW_KEY: { ...tied, sameAs: 'KEY' } })
+    const names = { checks: 'KEY', sends: 'SENT_KEY', added: 'NEW_KEY' }
+
+    /** Two projects as a rotation leaves them, at B with one value waiting in C; the third has nothing yet. */
+    const start = () => {
+      let clock = 10
+      const slots = (name) =>
+        Object.fromEntries(
+          [['A', 'before', 1], ['B', 'now', 2], ['C', 'waiting', 4]]
+            .map(([slot, value, at]) => [`${name}_${slot}`, { value, at }])
+            .concat([[pointerVariable(name), { value: 'B', at: 3 }]])
+        )
+      return { projects: { checks: slots('KEY'), sends: slots('SENT_KEY'), added: {} }, tick: () => (clock += 1) }
+    }
+    /** The projects as the API lists them: no value of any of it. */
+    const listed = ({ projects }) =>
+      Object.entries({ checks, sends, added }).map(([project, declared]) =>
+        remote(
+          project,
+          declared,
+          Object.fromEntries(
+            Object.entries(projects[project]).map(([name, { at }]) => [
+              name,
+              { id: name, value: undefined, type: 'sensitive', updatedAt: at, targets: ['production'] },
+            ])
+          )
+        )
+      )
+    /** Vercel, gone after so many changes. */
+    const goneAfter = ({ projects, tick }, changes) => {
+      let left = changes
+      const change = (act) => {
+        if (left === 0) throw new Error('gone')
+        left -= 1
+        act()
+      }
+      return {
+        set: async ({ project }, name, _environment, value) => change(() => (projects[project][name] = { value, at: tick() })),
+        remove: async ({ project }, { id }) => change(() => delete projects[project][id]),
+      }
+    }
+    const setUp = async (world, changes = Infinity) =>
+      applySetup(await planSetup(listed(world), 'production'), 'production', goneAfter(world, changes))
+    const rotate = async (world, changes = Infinity) =>
+      applyRotation(planRotation(listed(world)), 'production', { redeploy: false, vercel: goneAfter(world, changes) })
+    const agree = ({ projects }, when) => {
+      const environment = (project) => Object.fromEntries(Object.entries(projects[project]).map(([name, { value }]) => [name, value]))
+      const accepted = secretValues('KEY', environment('checks'))
+      for (const project of ['sends', 'added']) {
+        const { current } = secretsOf(names[project], environment(project))
+        if (current !== undefined) assert.ok(accepted.includes(current), `${project} sends what is not accepted: ${when}`)
+      }
+    }
+
+    let first = 0
+    for (let done = false; !done; first += 1) {
+      const world = start()
+      done = await setUp(world, first).then(() => true, () => false)
+      await rotate(world)
+      agree(world, `setup stopped after ${first} changes, then rotated`)
+      let second = 0
+      for (let finished = false; !finished; second += 1) {
+        const again = start()
+        await setUp(again, first).catch(() => undefined)
+        finished = await rotate(again, second).then(() => true, () => false)
+        // Both cut short can leave no slot safe for all, which it says, changing nothing.
+        await rotate(again).catch((error) => assert.match(error.message, /send one secret from different slots/))
+        agree(again, `setup stopped after ${first} changes, a rotation after ${second}, then rotated`)
+      }
+      assert.ok(second > 4)
+    }
+    assert.ok(first > 9)
   })
 
   test('catches up where a secret is checked before where it is sent, and nothing up to date or never deployed', () => {
