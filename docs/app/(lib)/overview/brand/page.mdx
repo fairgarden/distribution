@@ -60,12 +60,14 @@ service instead, at `brands/<client ID>` in its API.
 
 ## Where it is found
 
-In `brand/` beside the app, or in the nearest folder above that has one.
+In `brand/` beside the app, or in a folder above. The name and the logos are each
+from the nearest that has any, so an app can have a logo of its own and still go by
+the distribution's name.
 
 | Variable | |
 | --- | --- |
 | `FG_BRAND_DIR` | another folder, or `none` |
-| `FG_ID_NAME` | a name to go before the one in `brand.json`: set it for every app that is built, or they will not agree |
+| `FG_ID_NAME` | a name to go before the one in `brand.json`: set it for every app that is built, or they will not agree. With no `brand/` it is no brand by itself, and the id service is asked |
 
 Turbo has to know that a build reads it, or it answers with an older one. For each
 app that is built, in the distribution's `turbo.json`:
@@ -76,5 +78,4 @@ app that is built, in the distribution's `turbo.json`:
 "env": ["FG_ID_NAME", "FG_BRAND_DIR"]
 ```
 
-A distribution made with [`init`](/commands/init) has the first two for its
-monolith.
+A distribution made with [`init`](/commands/init) has all three for its monolith.

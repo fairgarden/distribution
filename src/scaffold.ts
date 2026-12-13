@@ -88,6 +88,8 @@ const MONOLITH_BUILD_OUTPUTS = [...BUILD_OUTPUTS, 'app/**', 'pages/**', 'public/
 
 /** What the apps are called and their logos are in the bundle, from outside any app: see `with-brand.ts`. */
 const MONOLITH_BUILD_INPUTS = ['$TURBO_DEFAULT$', '$TURBO_ROOT$/brand/**']
+/** Turbo keeps back any variable a task does not name, so without these neither would do anything. */
+const MONOLITH_BUILD_ENV = ['FG_BRAND_DIR', 'FG_ID_NAME']
 
 /**
  * The monolith compiles every app from its source, so its build waits for
@@ -116,6 +118,7 @@ const turboJson = (monolith: string | undefined): string =>
               dependsOn: ['^build:libs'],
               inputs: MONOLITH_BUILD_INPUTS,
               outputs: MONOLITH_BUILD_OUTPUTS,
+              env: MONOLITH_BUILD_ENV,
             },
             [`${monolith}#dev`]: { dependsOn: ['^build:libs'], persistent: true, cache: false },
           }

@@ -42,26 +42,48 @@ const attempt = <T>(read: () => T): T | undefined => {
   }
 }
 
+const isPicture = (dir: string, file: string): boolean =>
+  ['svg', 'png'].some((extension) => existsSync(path.join(dir, `${file}.${extension}`)))
+
+const servicesIn = (folder: string): string[] =>
+  ((attempt(() => readdirSync(folder, { withFileTypes: true })) ?? []) as Dirent[])
+    .filter((entry) => entry.isDirectory() && isPicture(path.join(folder, entry.name), 'logo'))
+    .map((entry) => entry.name)
+
+/** Where each part of a brand is. */
+export interface FoundBrand {
+  /** The folder whose `brand.json` says what the site is called. */
+  name: string | undefined
+  /** The folder the logos are in, the site's or only some of its services'. */
+  logos: string | undefined
+}
+
 /**
- * The `brand/` for what is built in `from`: beside it, or in a folder above,
- * as a distribution has it for every app. Found on disk rather than by git,
- * which a build host may not have, and which stops at a submodule.
+ * The `brand/` for what is built in `from`: beside it, or in a folder above, as
+ * a distribution has it for every app. The name and the logos are each from the
+ * nearest that has any, so an app with a logo of its own still goes by the
+ * distribution's name. Found on disk rather than by git, which a build host may
+ * not have, and which stops at a submodule.
  *
- * `FG_BRAND_DIR` names another, or `none`, as an app's own tests do, wherever
- * they run.
+ * `FG_BRAND_DIR` names one folder to look in instead, or `none`, as an app's own
+ * tests do, wherever they run.
  */
-export const findBrand = (from: string, named = process.env.FG_BRAND_DIR?.trim()): string | undefined => {
+export const findBrand = (from: string, named = process.env.FG_BRAND_DIR?.trim()): FoundBrand | undefined => {
   if (named === 'none') return undefined
+  const folders: string[] = []
   if (named) {
     const dir = path.resolve(from, named)
     if (!existsSync(dir)) throw new BrandError(`FG_BRAND_DIR is ${named}, and there is no ${dir}.`)
-    return dir
+    folders.push(dir)
+  } else {
+    for (let dir = path.resolve(from); ; dir = path.dirname(dir)) {
+      folders.push(path.join(dir, FOLDER))
+      if (path.dirname(dir) === dir) break
+    }
   }
-  for (let dir = path.resolve(from); ; dir = path.dirname(dir)) {
-    const found = path.join(dir, FOLDER)
-    if (['brand.json', 'logo.svg', 'logo.png'].some((file) => existsSync(path.join(found, file)))) return found
-    if (path.dirname(dir) === dir) return undefined
-  }
+  const name = folders.find((folder) => existsSync(path.join(folder, 'brand.json')))
+  const logos = folders.find((folder) => isPicture(folder, 'logo') || servicesIn(folder).length > 0)
+  return name || logos ? { name, logos } : undefined
 }
 
 /** A name as it is given: text, or each language's, as an object or the JSON of one. English is always there. */
@@ -109,10 +131,13 @@ export interface ReadBrand {
 }
 
 /**
- * What a `brand/` says, or undefined when nothing says what the site is
- * called. `name`, as `FG_ID_NAME` gives it, goes before the one in the folder.
+ * What a brand that was found says, or undefined when nothing does: no folder,
+ * or one with logos and no name for the site. `name`, as `FG_ID_NAME` gives it,
+ * goes before the one in the folder. By itself it is no brand, since the id
+ * service may have a logo to go with it.
  */
-export const readBrand = (folder: string | undefined, name?: string): ReadBrand | undefined => {
+export const readBrand = (found: FoundBrand | undefined, name?: string): ReadBrand | undefined => {
+  if (!found) return undefined
   const files = new Map<string, Buffer>()
 
   const imageAt = (file: string): BrandImage | undefined => {
@@ -135,7 +160,7 @@ export const readBrand = (folder: string | undefined, name?: string): ReadBrand 
     return light && { light, dark: imageAt(path.join(dir, 'logo-dark')) ?? null }
   }
 
-  const said = folder && attempt(() => readFileSync(path.join(folder, 'brand.json'), 'utf8'))
+  const said = found.name && readFileSync(path.join(found.name, 'brand.json'), 'utf8')
   let called: Pick<BuiltBrand, 'name' | 'names'>
   if (name?.trim()) called = parseName(name, 'FG_ID_NAME')
   else if (said) {
@@ -143,20 +168,17 @@ export const readBrand = (folder: string | undefined, name?: string): ReadBrand 
     try {
       json = JSON.parse(said)
     } catch (error) {
-      throw new BrandError(`${path.join(folder!, 'brand.json')} is not JSON: ${(error as Error).message}`)
+      throw new BrandError(`${path.join(found.name!, 'brand.json')} is not JSON: ${(error as Error).message}`)
     }
-    called = parseName(json.name, 'The name in brand/brand.json')
+    called = parseName(json.name, `The name in ${path.join(found.name!, 'brand.json')}`)
   } else return undefined
 
-  const entries: Dirent[] = (folder && attempt(() => readdirSync(folder, { withFileTypes: true }))) || []
-  const services = entries
-    .filter((entry) => entry.isDirectory())
-    .flatMap(({ name: service }) => {
-      const logo = logoIn(path.join(folder!, service))
-      return logo ? [[service, logo] as const] : []
-    })
-  const site = (folder && logoIn(folder)) || null
-  return { brand: { ...called, site, services: Object.fromEntries(services) }, files }
+  const { logos } = found
+  const services = logos ? servicesIn(logos).map((service) => [service, logoIn(path.join(logos, service))!] as const) : []
+  return {
+    brand: { ...called, site: (logos && logoIn(logos)) || null, services: Object.fromEntries(services) },
+    files,
+  }
 }
 
 const SERVED = /^[0-9a-f]{32}\.(svg|png)$/

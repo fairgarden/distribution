@@ -38,16 +38,25 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true })
 })
 
+const at = (...parts) => path.join(root, ...parts)
+/** What `members` has, as a build in its folder would. */
+const read = (name) => readBrand(findBrand(app), name)
+
 describe('the brand a build is given', () => {
-  it('is the folder of the distribution around the app, unless it has one of its own', () => {
+  it('is from the folder of the distribution around the app, the name and the logos each from the nearest that has any', () => {
     assert.equal(findBrand(app), undefined)
     put('brand/brand.json', '{"name":"Acme"}')
-    assert.equal(findBrand(app), path.join(root, 'brand'))
-    put('apps/members/brand/logo.svg', SVG())
-    assert.equal(findBrand(app), path.join(app, 'brand'))
+    put('brand/logo.svg', SVG())
+    assert.deepEqual(findBrand(app), { name: at('brand'), logos: at('brand') })
+    // A logo of its own, and the distribution's name.
+    put('apps/members/brand/logo.svg', SVG('0 0 10 10'))
+    assert.deepEqual(findBrand(app), { name: at('brand'), logos: path.join(app, 'brand') })
+    assert.equal(read().brand.name, 'Acme')
+    assert.equal(read().brand.site.light.width, 10)
     // One that says nothing is some other folder of that name.
     put('apps/other/brand/notes.txt', '')
-    assert.equal(findBrand(path.join(root, 'apps', 'other')), path.join(root, 'brand'))
+    put('apps/other/brand/empty/notes.txt', '')
+    assert.deepEqual(findBrand(at('apps', 'other')), { name: at('brand'), logos: at('brand') })
   })
 
   it('is the folder FG_BRAND_DIR names instead, or none', () => {
@@ -57,7 +66,7 @@ describe('the brand a build is given', () => {
     process.env.FG_BRAND_DIR = 'e2e/brand'
     assert.throws(() => findBrand(app), /FG_BRAND_DIR is e2e\/brand, and there is no/)
     put('apps/members/e2e/brand/brand.json', '{"name":"Test"}')
-    assert.equal(findBrand(app), path.join(app, 'e2e', 'brand'))
+    assert.deepEqual(findBrand(app), { name: path.join(app, 'e2e', 'brand'), logos: undefined })
   })
 
   it('has the name in each language, and each service’s logo with its proportions', () => {
@@ -66,7 +75,7 @@ describe('the brand a build is given', () => {
     put('brand/logo-dark.svg', SVG('0 0 40 20', '<g/>'))
     put('brand/members/logo.svg', SVG('0 0 10 10'))
     put('brand/empty/readme.md', '')
-    const { brand, files } = readBrand(path.join(root, 'brand'))
+    const { brand, files } = read()
     assert.deepEqual([brand.name, brand.names], ['Acme', { es: 'Acme Mundial' }])
     assert.deepEqual([brand.site.light.width, brand.site.light.height], [40, 20])
     assert.notEqual(brand.site.dark.url, brand.site.light.url)
@@ -76,31 +85,38 @@ describe('the brand a build is given', () => {
     for (const { light } of [brand.site, brand.services.members]) assert.match(light.url, /^\/brand\/[0-9a-f]{32}\.svg$/)
   })
 
-  it('goes by FG_ID_NAME before the folder, and is nothing when neither says what the site is called', () => {
+  it('goes by FG_ID_NAME before the name in the folder', () => {
     put('brand/brand.json', '{"name":"Acme"}')
-    assert.equal(readBrand(path.join(root, 'brand'), 'Other').brand.name, 'Other')
-    assert.deepEqual(readBrand(undefined, '{"en":"Other","fr":"Autre"}').brand, {
-      name: 'Other',
-      names: { fr: 'Autre' },
-      site: null,
-      services: {},
-    })
-    assert.equal(readBrand(undefined), undefined)
-    rmSync(path.join(root, 'brand'), { recursive: true })
-    put('brand/logo.svg', SVG())
-    assert.equal(readBrand(path.join(root, 'brand')), undefined)
+    assert.equal(read('Other').brand.name, 'Other')
+    assert.deepEqual(read('{"en":"Other","fr":"Autre"}').brand, { name: 'Other', names: { fr: 'Autre' }, site: null, services: {} })
+  })
+
+  it('is nothing without a folder, whatever FG_ID_NAME says: the id service may have a logo to go with it', () => {
+    assert.equal(read('Other'), undefined)
+    put('brand/brand.json', '{"name":"Acme"}')
+    process.env.FG_BRAND_DIR = 'none'
+    assert.equal(read('Other'), undefined)
+  })
+
+  it('can be only the logos of some services, once something says what the site is called', () => {
+    put('brand/members/logo.svg', SVG('0 0 10 10'))
+    assert.deepEqual(findBrand(app), { name: undefined, logos: at('brand') })
+    assert.equal(read(), undefined)
+    const { brand } = read('Acme')
+    assert.equal(brand.site, null)
+    assert.equal(brand.services.members.light.width, 10)
   })
 
   it('is refused, by file, when it cannot be used', () => {
     put('brand/brand.json', '{"name":{"es":"Acme"}}')
-    assert.throws(() => readBrand(path.join(root, 'brand')), /has no name in en/)
+    assert.throws(() => read(), /brand\.json has no name in en/)
     put('brand/brand.json', '{"name":')
-    assert.throws(() => readBrand(path.join(root, 'brand')), /brand\.json is not JSON/)
+    assert.throws(() => read(), /brand\.json is not JSON/)
     put('brand/brand.json', '{"name":"Acme"}')
     put('brand/logo.svg', 'not a picture')
-    assert.throws(() => readBrand(path.join(root, 'brand')), /logo\.svg is neither an SVG with a viewBox nor a PNG/)
+    assert.throws(() => read(), /logo\.svg is neither an SVG with a viewBox nor a PNG/)
     put('brand/logo.svg', SVG('0 0 1 1', ' '.repeat(513 * 1024)))
-    assert.throws(() => readBrand(path.join(root, 'brand')), /KB, and a logo can be 512/)
+    assert.throws(() => read(), /KB, and a logo can be 512/)
   })
 })
 
@@ -128,6 +144,13 @@ describe('withBrand', () => {
     const [, last] = await config.headers()
     assert.match(last.source, /^\/brand\//)
     assert.match(last.headers.find(({ key }) => key === 'Cache-Control').value, /immutable/)
+  })
+
+  it('leaves an app to ask the id service when there is no brand/, with a name set or without', async () => {
+    rmSync(at('brand'), { recursive: true })
+    process.env.FG_ID_NAME = 'Acme'
+    process.env.FG_BRAND = (await withBrand({})(BUILD)).env.FG_BRAND
+    assert.equal(builtBrand('members'), undefined)
   })
 
   it('does nothing for a deployment of many sites, whose names are the id service’s to say', async () => {

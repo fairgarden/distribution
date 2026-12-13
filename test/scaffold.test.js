@@ -64,7 +64,12 @@ test('every build is told FG_TENANT, which apps with a tenant segment read when 
 
 test("a monolith's cached build brings back the derived mount trees", async () => {
   const root = await scaffold(monolithRepo('acme'))
-  const outputs = readJson(root, 'turbo.json').tasks['acme-monolith#build'].outputs
+  const { inputs, outputs, env } = readJson(root, 'turbo.json').tasks['acme-monolith#build']
+  // The name and logos are built in from outside any app, so turbo has to be
+  // told of the folder, of what is copied out of it, and of what changes either.
+  assert.ok(inputs.includes('$TURBO_DEFAULT$') && inputs.includes('$TURBO_ROOT$/brand/**'))
+  assert.ok(outputs.includes('public/brand/**'))
+  assert.deepEqual(env, ['FG_BRAND_DIR', 'FG_ID_NAME'])
   assert.ok(outputs.includes('app/**'))
   assert.ok(outputs.includes('pages/**'))
 })
