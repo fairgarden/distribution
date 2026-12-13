@@ -1,5 +1,7 @@
 # Changelog
 
+## 0.1.0-alpha.10
+
 ## 0.1.0-alpha.9
 
 - `withBrand` builds the site's name and logos into an app, from the distribution's `brand/`, and `builtBrand` reads them: in the first HTML, with no app asking another. For a deployment of one site ([#22](https://github.com/fairgarden/distribution/pull/22))
