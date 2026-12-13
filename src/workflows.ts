@@ -462,9 +462,9 @@ export const rotationWorkflow = (): Files => ({
 
 # Rotates the secrets this distribution's apps generate — their session keys,
 # the client secrets they sign in to one another with — with no downtime:
-# each takes a new value and keeps the one before, which is still accepted
-# until the next rotation. Production is redeployed after each step, so a
-# secret one app checks is rotated before the one that sends it.
+# each moves to a value handed out the month before, so everything serving
+# accepts it already, and keeps the one before, which is still accepted until
+# the next rotation. Production is redeployed, with the value for next month.
 #
 # Signs in to Vercel with VERCEL_TOKEN, an Actions secret. Rotating more often
 # than a session lasts would sign people out; monthly is well clear of it.

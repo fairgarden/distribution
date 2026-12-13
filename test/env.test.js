@@ -8,8 +8,8 @@ import path from 'node:path'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import { deploymentAt, distributionDeployments, envApp, missing, requirementsFor } from '../dist/env.js'
-import { assertTies, planCatchUp, planRotation, planSetup, remotesOf } from '../dist/env-vercel.js'
-import { pointerVariable, secretValues } from '../dist/secrets.js'
+import { applyRotation, applySetup, assertTies, planCatchUp, planRotation, planSetup, remotesOf } from '../dist/env-vercel.js'
+import { pointerVariable, secretsOf, secretValues } from '../dist/secrets.js'
 import { rotationWorkflow } from '../dist/workflows.js'
 
 process.env.GIT_CONFIG_COUNT = '1'
@@ -112,7 +112,8 @@ const distribution = ({ monolith }) => {
  * variables by environment, and every call it was given in a log. Like Vercel,
  * it never shows a sensitive value, lists an encrypted one as its ciphertext,
  * and says when each variable was set; `policy: 'sensitive'` stores everything
- * sensitive, as a team policy does. `env` is what points fg-dist at it.
+ * sensitive, as a team policy does, and `'readable'` nothing. `env` is what
+ * points fg-dist at it.
  */
 const fakeVercel = async (projects = {}, { policy } = {}) => {
   const state = { projects: structuredClone(projects), policy, clock: 1, log: [], deployed: {}, redeploys: {}, teams: [] }
@@ -150,7 +151,8 @@ const fakeVercel = async (projects = {}, { policy } = {}) => {
       state.log.push(`env add ${body.key} ${environment} ${name}`)
       const variable = (project(name)[body.key] ??= {})
       if (variable[environment]) return reply(response, 400, { error: { message: 'exists' } })
-      const sensitive = (state.policy === 'sensitive' && environment !== 'development') || body.type === 'sensitive'
+      const sensitive =
+        state.policy !== 'readable' && ((state.policy === 'sensitive' && environment !== 'development') || body.type === 'sensitive')
       variable[environment] = { value: body.value, sensitive, updatedAt: state.clock++ }
       return reply(response, 201, { created: { id: `${body.key}:${environment}` } })
     }
@@ -195,6 +197,12 @@ const fakeVercel = async (projects = {}, { policy } = {}) => {
   // Answering only while a test waits on the CLI: never what keeps the process up.
   server.unref()
   const read = () => structuredClone(state)
+  const environmentOf = (name, environment) =>
+    Object.fromEntries(
+      Object.entries(state.projects[name] ?? {}).flatMap(([variable, targets]) =>
+        targets[environment] ? [[variable, targets[environment].value]] : []
+      )
+    )
   return {
     env: {
       VERCEL_API_URL: `http://127.0.0.1:${server.address().port}`,
@@ -210,16 +218,12 @@ const fakeVercel = async (projects = {}, { policy } = {}) => {
     failing: (name) => (state.failing = name),
     // What the test can see and the tool never can.
     value: (name, key, environment = 'production') => structuredClone(state.projects[name]?.[key]?.[environment]),
-    /** A secret's values as the app reads it, newest first. */
-    secret: (name, key, environment = 'production') =>
-      secretValues(
-        key,
-        Object.fromEntries(
-          Object.entries(state.projects[name] ?? {}).flatMap(([variable, targets]) =>
-            targets[environment] ? [[variable, targets[environment].value]] : []
-          )
-        )
-      ),
+    /** A secret's values as the app reads it, the one in use first. */
+    secret: (name, key, environment = 'production') => secretValues(key, environmentOf(name, environment)),
+    /** And by what each is for. */
+    secrets: (name, key, environment = 'production') => secretsOf(key, environmentOf(name, environment)),
+    /** What a deployment made now would be given, to look at once it has been superseded. */
+    deployment: (name, environment = 'production') => environmentOf(name, environment),
   }
 }
 
@@ -384,14 +388,22 @@ describe('setting up Vercel', () => {
     const result = await fgDist(root, ['env', 'setup'], vercel.env)
     assert.equal(result.status, 1, result.stderr)
 
-    const slot = vercel.value('acme-id', 'ACME_ID_SERVICE_MEMBERS_SECRET_A')
+    const slot = vercel.value('acme-id', 'ACME_ID_SERVICE_MEMBERS_SECRET_B')
     assert.equal(slot.sensitive, true)
     assert.ok(slot.value.length >= 40)
     // the pointer is only a letter, and readable
-    assert.deepEqual(vercel.value('acme-id', 'ACME_ID_SERVICE_MEMBERS_ROTATION').value, 'A')
-    // one value, set alike in both projects: members signs in with what id checks
-    assert.deepEqual(vercel.secret('acme-members', 'ACME_MEMBERS_CLIENT_SECRET'), [slot.value])
-    assert.equal(vercel.value('acme-members', 'ACME_MEMBERS_SECRET_A').sensitive, true)
+    assert.deepEqual(vercel.value('acme-id', 'ACME_ID_SERVICE_MEMBERS_ROTATION').value, 'B')
+    // the one to follow it is there from the start, only to be accepted
+    const next = vercel.value('acme-id', 'ACME_ID_SERVICE_MEMBERS_SECRET_C')
+    assert.equal(next.sensitive, true)
+    assert.notEqual(next.value, slot.value)
+    // alike in both projects: members signs in with what id checks, now and next
+    assert.deepEqual(vercel.secrets('acme-members', 'ACME_MEMBERS_CLIENT_SECRET'), {
+      current: slot.value,
+      retired: [],
+      upcoming: [next.value],
+    })
+    assert.equal(vercel.value('acme-members', 'ACME_MEMBERS_SECRET_B').sensitive, true)
     assert.equal(vercel.value('acme-id', 'ACME_ID_SERVICE_MEMBERS_CLAIMS').value, 'membership')
 
     assert.match(result.stderr, /acme-id {2}ACME_ID_SMTP_URL \(production\): nothing to set it to/)
@@ -399,14 +411,14 @@ describe('setting up Vercel', () => {
     assert.match(result.stderr, /acme-members {2}ACME_MEMBERS_ID_URL \(production\): nothing to set it to/)
   })
 
-  test('leaves the secrets it set alone when run again, and rotates into the other slot', async () => {
+  test('leaves the secrets it set alone when run again, and rotates on to the one it handed out', async () => {
     const root = distribution({ monolith: true })
     const vercel = await fakeVercel()
     const production = ['env', 'setup', '--environment', 'production']
     await fgDist(root, production, vercel.env)
     const set = vercel.secret('acme-core', 'ACME_MEMBERS_SECRET')
-    assert.equal(set.length, 1)
-    // the pointers are listed encrypted, so which slot is in use is the newest set
+    assert.equal(set.length, 2)
+    // the pointers are listed encrypted, so which slot is in use is told from when each was set
     const again = await fgDist(root, production, vercel.env)
     assert.doesNotMatch(again.stdout, /ACME_MEMBERS_SECRET/)
     assert.deepEqual(vercel.secret('acme-core', 'ACME_MEMBERS_SECRET'), set)
@@ -414,9 +426,10 @@ describe('setting up Vercel', () => {
     vercel.deploy()
     const rotated = await fgDist(root, ['env', 'rotate', '--yes'], vercel.env)
     assert.equal(rotated.status, 0, rotated.stderr)
-    const [now, before] = vercel.secret('acme-core', 'ACME_MEMBERS_SECRET')
-    assert.equal(before, set[0])
-    assert.notEqual(now, before)
+    const { current, retired, upcoming } = vercel.secrets('acme-core', 'ACME_MEMBERS_SECRET')
+    assert.equal(current, set[1])
+    assert.deepEqual(retired, [set[0]])
+    assert.ok(upcoming.length === 1 && !set.includes(upcoming[0]))
   })
 
   test('sets up production and previews, each with values of its own, unless told one', async () => {
@@ -435,17 +448,17 @@ describe('setting up Vercel', () => {
     const only = await fakeVercel()
     await fgDist(root, ['env', 'setup', '--environment', 'preview'], only.env)
     assert.deepEqual(only.secret('acme-core', 'ACME_MEMBERS_SECRET'), [])
-    assert.equal(only.secret('acme-core', 'ACME_MEMBERS_SECRET', 'preview').length, 1)
+    assert.equal(only.secret('acme-core', 'ACME_MEMBERS_SECRET', 'preview').length, 2)
   })
 
   test('takes a slot nothing points at for no secret, and repairs it', async () => {
     const root = distribution({ monolith: true })
     // as a setup that stopped between the slot and its pointer leaves it
-    const stranded = { 'acme-core': { ACME_MEMBERS_SECRET_A: { production: { value: 'x', sensitive: true, updatedAt: 0 } } } }
+    const stranded = { 'acme-core': { ACME_MEMBERS_SECRET_B: { production: { value: 'x', sensitive: true, updatedAt: 0 } } } }
     const check = await fgDist(path.join(root, 'apps', 'monolith'), ['env', 'check', '--build'], {
       VERCEL: '1',
       VERCEL_ENV: 'production',
-      ACME_MEMBERS_SECRET_A: 'x',
+      ACME_MEMBERS_SECRET_B: 'x',
     })
     assert.match(check.stderr, /ACME_MEMBERS_SECRET {2}\(@acme\/members\)/)
 
@@ -455,9 +468,9 @@ describe('setting up Vercel', () => {
     assert.doesNotMatch(setup.stderr, /failed/)
     // over the value nothing pointed at, which is not kept as one before it
     const values = vercel.secret('acme-core', 'ACME_MEMBERS_SECRET')
-    assert.equal(values.length, 1)
-    assert.notEqual(values[0], 'x')
-    assert.equal(vercel.value('acme-core', 'ACME_MEMBERS_ROTATION').value, 'A')
+    assert.equal(values.length, 2)
+    assert.ok(!values.includes('x'))
+    assert.equal(vercel.value('acme-core', 'ACME_MEMBERS_ROTATION').value, 'B')
   })
 
   test('fills in a shared secret one side has by moving both to a new one, reading neither', async () => {
@@ -469,10 +482,10 @@ describe('setting up Vercel', () => {
       },
     })
     await fgDist(root, ['env', 'setup'], vercel.env)
-    const [fresh, kept] = vercel.secret('acme-id', 'ACME_ID_SERVICE_MEMBERS_SECRET')
+    const { current: fresh, retired, upcoming } = vercel.secrets('acme-id', 'ACME_ID_SERVICE_MEMBERS_SECRET')
     // id takes the new one and still accepts what it had; members sends the new one
-    assert.equal(kept, 'unseen')
-    assert.deepEqual(vercel.secret('acme-members', 'ACME_MEMBERS_CLIENT_SECRET'), [fresh])
+    assert.deepEqual(retired, ['unseen'])
+    assert.deepEqual(vercel.secrets('acme-members', 'ACME_MEMBERS_CLIENT_SECRET'), { current: fresh, retired: [], upcoming })
     assert.equal(vercel.value('acme-members', 'ACME_MEMBERS_CLIENT_ROTATION').value, 'B')
   })
 
@@ -484,8 +497,9 @@ describe('setting up Vercel', () => {
     await fgDist(root, ['env', 'setup'], vercel.env)
     assert.equal(vercel.value('acme-members', 'ACME_ID_SERVICE_MEMBERS_SECRET_A').value, 'stale')
     assert.equal(vercel.value('acme-members', 'ACME_ID_SERVICE_MEMBERS_ROTATION'), undefined)
-    const [value] = vercel.secret('acme-id', 'ACME_ID_SERVICE_MEMBERS_SECRET')
-    assert.deepEqual(vercel.secret('acme-members', 'ACME_MEMBERS_CLIENT_SECRET'), [value])
+    const values = vercel.secret('acme-id', 'ACME_ID_SERVICE_MEMBERS_SECRET')
+    assert.equal(values.length, 2)
+    assert.deepEqual(vercel.secret('acme-members', 'ACME_MEMBERS_CLIENT_SECRET'), values)
   })
 
   test('sets a variable that is there but empty, rather than add it again', async () => {
@@ -624,55 +638,136 @@ describe('rotating', () => {
     return { root, vercel }
   }
 
-  test('checks before it sends, and never reads a secret to do it', async () => {
+  test('puts to use only what every deployment serving accepts already, and never reads a secret to do it', async () => {
     const { root, vercel } = await setUp(false)
-    const [old] = vercel.secret('acme-id', 'ACME_ID_SERVICE_MEMBERS_SECRET')
+    const before = vercel.secrets('acme-id', 'ACME_ID_SERVICE_MEMBERS_SECRET')
+    // what is serving as the rotation goes out, and for as long as it takes to
+    const serving = { id: vercel.deployment('acme-id'), members: vercel.deployment('acme-members') }
     const result = await fgDist(root, ['env', 'rotate', '--yes'], vercel.env)
     assert.equal(result.status, 0, result.stderr)
 
-    // id checks the new one and the old; members sends the new one
-    const [fresh, kept] = vercel.secret('acme-id', 'ACME_ID_SERVICE_MEMBERS_SECRET')
-    assert.equal(kept, old)
-    assert.notEqual(fresh, old)
-    assert.equal(vercel.secret('acme-members', 'ACME_MEMBERS_CLIENT_SECRET')[0], fresh)
-    // the new value went into the other slot, sensitive, and the pointer moved to it
-    assert.equal(vercel.value('acme-id', 'ACME_ID_SERVICE_MEMBERS_SECRET_B').sensitive, true)
-    assert.equal(vercel.value('acme-id', 'ACME_ID_SERVICE_MEMBERS_ROTATION').value, 'B')
-
-    const log = vercel.read().log.slice(vercel.before.log.length)
-    const step = (entry) => {
-      const at = log.findIndex((line) => line.startsWith(entry))
-      assert.notEqual(at, -1, `${entry} never happened: ${log.join(' | ')}`)
-      return at
+    const after = vercel.secrets('acme-id', 'ACME_ID_SERVICE_MEMBERS_SECRET')
+    assert.equal(after.current, before.upcoming[0])
+    assert.deepEqual(after.retired, [before.current])
+    assert.deepEqual(vercel.secrets('acme-members', 'ACME_MEMBERS_CLIENT_SECRET'), after)
+    // either side, from before or after, accepts what either side sends
+    const checks = (env) => secretValues('ACME_ID_SERVICE_MEMBERS_SECRET', env)
+    const sends = (env) => secretsOf('ACME_MEMBERS_CLIENT_SECRET', env).current
+    for (const id of [serving.id, vercel.deployment('acme-id')]) {
+      for (const members of [serving.members, vercel.deployment('acme-members')]) assert.ok(checks(id).includes(sends(members)))
     }
-    // what checks it is redeployed with both before anything sends the new one
-    assert.ok(step('env add ACME_ID_SERVICE_MEMBERS_SECRET_B') < step('redeploy dpl_acme-id'))
-    assert.ok(step('redeploy dpl_acme-id') < step('env add ACME_MEMBERS_CLIENT_SECRET_B'))
-    // and each value before the pointer at it
-    assert.ok(step('env add ACME_MEMBERS_CLIENT_SECRET_B') < step('env update ACME_MEMBERS_CLIENT_ROTATION'))
-    // members' own session key waits for its client secret: one redeploy for both
-    assert.equal(log.filter((line) => line.startsWith('redeploy dpl_acme-members')).length, 1)
+
+    // the pointer moved, and the next value went where the one before last was, sensitive
+    assert.equal(vercel.value('acme-id', 'ACME_ID_SERVICE_MEMBERS_ROTATION').value, 'C')
+    assert.equal(vercel.value('acme-id', 'ACME_ID_SERVICE_MEMBERS_SECRET_A').sensitive, true)
+    const log = vercel.read().log.slice(vercel.before.log.length)
+    const at = (entry) => log.findIndex((line) => line.startsWith(entry))
+    assert.ok(at('env update ACME_ID_SERVICE_MEMBERS_ROTATION') < at('env add ACME_ID_SERVICE_MEMBERS_SECRET_A'))
+    // with no order to keep to, one redeploy each
+    assert.deepEqual(log.filter((line) => line.startsWith('redeploy ')).sort(), ['redeploy dpl_acme-id', 'redeploy dpl_acme-members'])
   })
 
-  test('keeps one value before the new one, and drops the rest', async () => {
+  test('keeps the one before and the one after, month by month, and drops the rest', async () => {
     const { root, vercel } = await setUp(true)
-    await fgDist(root, ['env', 'rotate', '--yes'], vercel.env)
-    const second = vercel.secret('acme-core', 'ACME_MEMBERS_SECRET')
-    await fgDist(root, ['env', 'rotate', '--yes'], vercel.env)
-    const third = vercel.secret('acme-core', 'ACME_MEMBERS_SECRET')
-    assert.equal(third.length, 2)
-    assert.equal(third[1], second[0])
-    assert.ok(!third.includes(second[1]))
+    let last = vercel.secrets('acme-core', 'ACME_MEMBERS_SECRET')
+    for (const slot of ['C', 'A', 'B', 'C']) {
+      assert.equal((await fgDist(root, ['env', 'rotate', '--yes'], vercel.env)).status, 0)
+      const now = vercel.secrets('acme-core', 'ACME_MEMBERS_SECRET')
+      assert.equal(vercel.value('acme-core', 'ACME_MEMBERS_ROTATION').value, slot)
+      assert.equal(now.current, last.upcoming[0])
+      assert.deepEqual(now.retired, [last.current])
+      assert.equal(now.upcoming.length, 1)
+      assert.ok(![last.current, ...last.retired, ...last.upcoming].includes(now.upcoming[0]))
+      last = now
+    }
   })
 
-  test('finds the slot in use from when each was set, where a team policy hides even the pointer', async () => {
+  test('leaves nothing accepted that leaked, the next value included, after three', async () => {
+    const { root, vercel } = await setUp(true)
+    const leaked = vercel.secret('acme-core', 'ACME_MEMBERS_SECRET')
+    const rotate = async () => {
+      assert.equal((await fgDist(root, ['env', 'rotate', '--yes', 'ACME_MEMBERS_SECRET'], vercel.env)).status, 0)
+      return vercel.secrets('acme-core', 'ACME_MEMBERS_SECRET')
+    }
+    assert.ok(leaked.includes((await rotate()).current))
+    assert.ok(!leaked.includes((await rotate()).current))
+    const { current, retired, upcoming } = await rotate()
+    for (const value of [current, ...retired, ...upcoming]) assert.ok(!leaked.includes(value))
+  })
+
+  test('tells where it has got to from when each was set, where a team policy hides even the pointer', async () => {
     const { root, vercel } = await setUp(true, { policy: 'sensitive' })
     assert.equal(vercel.value('acme-core', 'ACME_MEMBERS_ROTATION').sensitive, true)
-    for (const expected of ['B', 'A', 'B']) {
+    for (const expected of ['C', 'A', 'B', 'C']) {
       const result = await fgDist(root, ['env', 'rotate', '--yes'], vercel.env)
       assert.equal(result.status, 0, result.stderr)
       assert.equal(vercel.value('acme-core', 'ACME_MEMBERS_ROTATION').value, expected)
-      assert.equal(vercel.secret('acme-core', 'ACME_MEMBERS_SECRET').length, 2)
+      assert.equal(vercel.secret('acme-core', 'ACME_MEMBERS_SECRET').length, 3)
+    }
+  })
+
+  const set = (value, updatedAt, sensitive = true) => ({ production: { value, sensitive, updatedAt } })
+
+  for (const [from, other, to, after] of [
+    ['A', 'B', 'B', 'C'],
+    ['B', 'A', 'C', 'A'],
+  ]) {
+    test(`makes the value it moves to where none is waiting, as for a secret with two slots, at ${from}`, async () => {
+      const root = distribution({ monolith: true })
+      const vercel = await fakeVercel({
+        'acme-core': {
+          [`ACME_MEMBERS_SECRET_${from}`]: set('now', 2),
+          [`ACME_MEMBERS_SECRET_${other}`]: set('before', 1),
+          ACME_MEMBERS_ROTATION: set(from, 3),
+        },
+      })
+      // after what is above, whatever its clock says
+      while (vercel.read().clock < 5) vercel.deploy()
+      const start = vercel.read().log.length
+      const result = await fgDist(root, ['env', 'rotate', '--yes', 'ACME_MEMBERS_SECRET'], vercel.env)
+      assert.equal(result.status, 0, result.stderr)
+      const verb = (slot) => (slot === 'C' ? 'add' : 'update')
+      assert.deepEqual(vercel.read().log.slice(start).filter((line) => !line.startsWith('env list')), [
+        `env ${verb(to)} ACME_MEMBERS_SECRET_${to} production acme-core`,
+        'env update ACME_MEMBERS_ROTATION production acme-core',
+        `env ${verb(after)} ACME_MEMBERS_SECRET_${after} production acme-core`,
+        'redeploy dpl_acme-core',
+      ])
+      const { current, retired, upcoming } = vercel.secrets('acme-core', 'ACME_MEMBERS_SECRET')
+      assert.deepEqual(retired, ['now'])
+      assert.ok(upcoming.length === 1 && !['now', 'before', current].includes(upcoming[0]))
+    })
+  }
+
+  test('has what checks a shared secret take a value nobody was handed before anything sends it', async () => {
+    const root = distribution({ monolith: false })
+    const vercel = await fakeVercel({
+      'acme-id': { ACME_ID_SERVICE_MEMBERS_SECRET_A: set('now', 1), ACME_ID_SERVICE_MEMBERS_ROTATION: set('A', 2) },
+      'acme-members': { ACME_MEMBERS_CLIENT_SECRET_A: set('now', 1), ACME_MEMBERS_CLIENT_ROTATION: set('A', 2) },
+    })
+    while (vercel.read().clock < 5) vercel.deploy()
+    const result = await fgDist(root, ['env', 'rotate', '--yes', 'ACME_ID_SERVICE_MEMBERS_SECRET'], vercel.env)
+    assert.equal(result.status, 0, result.stderr)
+    const { log } = vercel.read()
+    const at = (entry) => log.findIndex((line) => line.startsWith(entry))
+    assert.ok(at('env add ACME_ID_SERVICE_MEMBERS_SECRET_B') < at('redeploy dpl_acme-id'))
+    assert.ok(at('redeploy dpl_acme-id') < at('env add ACME_MEMBERS_CLIENT_SECRET_B'))
+    assert.ok(at('env add ACME_MEMBERS_CLIENT_SECRET_B') < at('redeploy dpl_acme-members'))
+  })
+
+  test('finishes one that stopped at any point, without using what is not out there or losing what is', async () => {
+    const start = { ACME_MEMBERS_SECRET_A: set('before', 1), ACME_MEMBERS_SECRET_B: set('now', 2), ACME_MEMBERS_SECRET_C: set('next', 4), ACME_MEMBERS_ROTATION: set('B', 3) }
+    // stopped after the pointer moved, before the one after was handed out
+    const stopped = { ...start, ACME_MEMBERS_ROTATION: set('C', 5) }
+    for (const policy of [undefined, 'sensitive']) {
+      const root = distribution({ monolith: true })
+      const vercel = await fakeVercel({ 'acme-core': stopped }, { policy })
+      const result = await fgDist(root, ['env', 'rotate', '--yes', 'ACME_MEMBERS_SECRET'], vercel.env)
+      assert.equal(result.status, 0, result.stderr)
+      const { current, retired, upcoming } = vercel.secrets('acme-core', 'ACME_MEMBERS_SECRET')
+      assert.equal(vercel.value('acme-core', 'ACME_MEMBERS_ROTATION').value, 'A')
+      assert.deepEqual(retired, ['next'])
+      assert.ok(![...retired, 'now', 'before'].includes(current) && upcoming.length === 1)
     }
   })
 
@@ -712,9 +807,9 @@ describe('rotating', () => {
       'acme-core': { ACME_MEMBERS_SECRET: { production: { value: 'by-hand', sensitive: true, updatedAt: 0 } } },
     })
     await fgDist(root, ['env', 'rotate', '--yes', '--no-redeploy', 'ACME_MEMBERS_SECRET'], vercel.env)
-    const first = vercel.secret('acme-core', 'ACME_MEMBERS_SECRET')
-    assert.equal(first.length, 2)
-    assert.equal(first[1], 'by-hand')
+    const first = vercel.secrets('acme-core', 'ACME_MEMBERS_SECRET')
+    assert.deepEqual(first.retired, ['by-hand'])
+    assert.equal(first.upcoming.length, 1)
     await fgDist(root, ['env', 'rotate', '--yes', '--no-redeploy', 'ACME_MEMBERS_SECRET'], vercel.env)
     assert.equal(vercel.value('acme-core', 'ACME_MEMBERS_SECRET'), undefined)
     assert.ok(!vercel.secret('acme-core', 'ACME_MEMBERS_SECRET').includes('by-hand'))
@@ -728,7 +823,7 @@ describe('rotating', () => {
     assert.deepEqual(vercel.read().projects, vercel.before.projects)
   })
 
-  test('checks first whichever side declares the tie', async () => {
+  test('gives both sides the same values whichever declares the tie', async () => {
     const root = distribution({ monolith: false })
     // the same secret, tied from the side that checks it instead
     const manifest = path.join(root, 'apps', 'members', 'package.json')
@@ -739,16 +834,15 @@ describe('rotating', () => {
     const vercel = await fakeVercel()
     await fgDist(root, ['env', 'setup'], vercel.env)
     vercel.deploy()
-    const before = vercel.read().log.length
     assert.equal((await fgDist(root, ['env', 'rotate', '--yes'], vercel.env)).status, 0)
-    const log = vercel.read().log.slice(before)
-    const at = (entry) => log.findIndex((line) => line.startsWith(entry))
-    assert.ok(at('redeploy dpl_acme-id') !== -1 && at('redeploy dpl_acme-id') < at('env add ACME_MEMBERS_CLIENT_SECRET_B'))
+    assert.deepEqual(
+      vercel.secrets('acme-members', 'ACME_MEMBERS_CLIENT_SECRET'),
+      vercel.secrets('acme-id', 'ACME_ID_SERVICE_MEMBERS_SECRET')
+    )
   })
 
   test('finishes a rotation that stopped between the sides without overwriting what is still sent', async () => {
     const root = distribution({ monolith: false })
-    const set = (value, updatedAt, sensitive = true) => ({ production: { value, sensitive, updatedAt } })
     // id took a new value into B and was redeployed; members never got it, and still sends A
     const vercel = await fakeVercel({
       'acme-id': {
@@ -764,12 +858,12 @@ describe('rotating', () => {
     const result = await fgDist(root, ['env', 'rotate', '--yes', 'ACME_ID_SERVICE_MEMBERS_SECRET'], vercel.env)
     assert.equal(result.status, 0, result.stderr)
     // id still accepts what members was sending while the new value reached it
-    const [fresh, kept] = vercel.secret('acme-id', 'ACME_ID_SERVICE_MEMBERS_SECRET')
-    assert.equal(kept, 'sent')
-    assert.deepEqual(vercel.secret('acme-members', 'ACME_MEMBERS_CLIENT_SECRET'), [fresh, 'sent'])
+    const after = vercel.secrets('acme-id', 'ACME_ID_SERVICE_MEMBERS_SECRET')
+    assert.deepEqual(after.retired, ['sent'])
+    assert.deepEqual(vercel.secrets('acme-members', 'ACME_MEMBERS_CLIENT_SECRET'), after)
   })
 
-  test('redeploys what a stopped rotation left behind before choosing a slot', async () => {
+  test('redeploys what a stopped rotation left behind before anything else', async () => {
     const { root, vercel } = await setUp(false)
     // members takes its new value, and its redeploy fails: production still sends the old one
     vercel.failing('acme-members')
@@ -784,7 +878,7 @@ describe('rotating', () => {
     const at = (entry) => log.findIndex((line) => line.startsWith(entry))
     // what members sends is live before the slot it was sent from is gone over
     assert.notEqual(at('redeploy dpl_acme-members'), -1)
-    assert.ok(at('redeploy dpl_acme-members') < at('env update ACME_ID_SERVICE_MEMBERS_SECRET_A'))
+    assert.ok(at('redeploy dpl_acme-members') < at('env update ACME_ID_SERVICE_MEMBERS_SECRET_B'))
   })
 
   test('without redeploying, will not rotate what production has not caught up with', async () => {
@@ -805,6 +899,84 @@ describe('rotating', () => {
     at: project,
     target: { project },
     existing: new Map(Object.entries(existing)),
+  })
+
+  test('never has one project send what another does not accept, wherever a setup or a rotation stopped', async () => {
+    const tied = { ...secret, required: 'deployed' }
+    const checks = app('@acme/checks', { KEY: { ...tied, verifies: true } })
+    const sends = app('@acme/sends', { SENT_KEY: { ...tied, sameAs: 'KEY' } })
+    const added = app('@acme/added', { NEW_KEY: { ...tied, sameAs: 'KEY' } })
+    const names = { checks: 'KEY', sends: 'SENT_KEY', added: 'NEW_KEY' }
+
+    /** Two projects as a rotation leaves them, at B with one value waiting in C; the third has nothing yet. */
+    const start = () => {
+      let clock = 10
+      const slots = (name) =>
+        Object.fromEntries(
+          [['A', 'before', 1], ['B', 'now', 2], ['C', 'waiting', 4]]
+            .map(([slot, value, at]) => [`${name}_${slot}`, { value, at }])
+            .concat([[pointerVariable(name), { value: 'B', at: 3 }]])
+        )
+      return { projects: { checks: slots('KEY'), sends: slots('SENT_KEY'), added: {} }, tick: () => (clock += 1) }
+    }
+    /** The projects as the API lists them: no value of any of it. */
+    const listed = ({ projects }) =>
+      Object.entries({ checks, sends, added }).map(([project, declared]) =>
+        remote(
+          project,
+          declared,
+          Object.fromEntries(
+            Object.entries(projects[project]).map(([name, { at }]) => [
+              name,
+              { id: name, value: undefined, type: 'sensitive', updatedAt: at, targets: ['production'] },
+            ])
+          )
+        )
+      )
+    /** Vercel, gone after so many changes. */
+    const goneAfter = ({ projects, tick }, changes) => {
+      let left = changes
+      const change = (act) => {
+        if (left === 0) throw new Error('gone')
+        left -= 1
+        act()
+      }
+      return {
+        set: async ({ project }, name, _environment, value) => change(() => (projects[project][name] = { value, at: tick() })),
+        remove: async ({ project }, { id }) => change(() => delete projects[project][id]),
+      }
+    }
+    const setUp = async (world, changes = Infinity) =>
+      applySetup(await planSetup(listed(world), 'production'), 'production', goneAfter(world, changes))
+    const rotate = async (world, changes = Infinity) =>
+      applyRotation(planRotation(listed(world)), 'production', { redeploy: false, vercel: goneAfter(world, changes) })
+    const agree = ({ projects }, when) => {
+      const environment = (project) => Object.fromEntries(Object.entries(projects[project]).map(([name, { value }]) => [name, value]))
+      const accepted = secretValues('KEY', environment('checks'))
+      for (const project of ['sends', 'added']) {
+        const { current } = secretsOf(names[project], environment(project))
+        if (current !== undefined) assert.ok(accepted.includes(current), `${project} sends what is not accepted: ${when}`)
+      }
+    }
+
+    let first = 0
+    for (let done = false; !done; first += 1) {
+      const world = start()
+      done = await setUp(world, first).then(() => true, () => false)
+      await rotate(world)
+      agree(world, `setup stopped after ${first} changes, then rotated`)
+      let second = 0
+      for (let finished = false; !finished; second += 1) {
+        const again = start()
+        await setUp(again, first).catch(() => undefined)
+        finished = await rotate(again, second).then(() => true, () => false)
+        // Both cut short can leave no slot safe for all, which it says, changing nothing.
+        await rotate(again).catch((error) => assert.match(error.message, /send one secret from different slots/))
+        agree(again, `setup stopped after ${first} changes, a rotation after ${second}, then rotated`)
+      }
+      assert.ok(second > 4)
+    }
+    assert.ok(first > 9)
   })
 
   test('catches up where a secret is checked before where it is sent, and nothing up to date or never deployed', () => {
@@ -876,10 +1048,10 @@ describe('rotating', () => {
     const set = (value, updatedAt) => ({ production: { value, sensitive: true, updatedAt } })
     const vercel = await fakeVercel({ 'acme-core': { ACME_MEMBERS_SECRET: set('by-hand', 0), ACME_MEMBERS_SECRET_A: set('stranded', 1) } })
     await fgDist(root, ['env', 'rotate', '--yes', 'ACME_MEMBERS_SECRET'], vercel.env)
-    const [, before, ...rest] = vercel.secret('acme-core', 'ACME_MEMBERS_SECRET')
-    // what is accepted beside the new value is what was in use, and nothing nobody used
-    assert.equal(before, 'by-hand')
-    assert.deepEqual(rest, [])
+    const { retired, upcoming } = vercel.secrets('acme-core', 'ACME_MEMBERS_SECRET')
+    // what is accepted beside the new value and the next is what was in use, and nothing nobody used
+    assert.deepEqual(retired, ['by-hand'])
+    assert.ok(upcoming.length === 1 && upcoming[0] !== 'stranded')
     await fgDist(root, ['env', 'rotate', '--yes', 'ACME_MEMBERS_SECRET'], vercel.env)
     assert.equal(vercel.value('acme-core', 'ACME_MEMBERS_SECRET'), undefined)
   })
@@ -916,6 +1088,91 @@ describe('rotating', () => {
     assert.equal(result.status, 1)
     assert.match(result.stdout, /Pass --yes/)
     assert.deepEqual(vercel.read().projects, vercel.before.projects)
+  })
+})
+
+describe("an operator's token", () => {
+  /** The distribution's apps, as ones that take it. */
+  const taking = (options) => {
+    const root = distribution(options)
+    for (const app of ['id', 'members']) {
+      const file = path.join(root, 'apps', app, 'package.json')
+      const manifest = JSON.parse(readFileSync(file, 'utf8'))
+      manifest.fairgarden.env.FG_OPERATOR_TOKEN = { description: 'Does one thing, once.', sensitive: true }
+      json(file, manifest)
+    }
+    return root
+  }
+  const make = (root, vercel, ...options) => fgDist(root, ['env', 'operator-token', '--yes', ...options], vercel.env)
+  const shown = ({ stdout }) => /^ {2}(\S{40,})$/m.exec(stdout)?.[1]
+
+  test('is set where nobody can read it back, alike in each project, and shown once production has it', async () => {
+    const root = taking({ monolith: false })
+    const vercel = await fakeVercel({ 'acme-id': {}, 'acme-members': {} })
+    vercel.deploy()
+    const result = await make(root, vercel)
+    assert.equal(result.status, 0, result.stderr)
+    const token = shown(result)
+    for (const project of ['acme-id', 'acme-members']) {
+      const { value, sensitive } = vercel.value(project, 'FG_OPERATOR_TOKEN')
+      assert.equal(value, token)
+      assert.equal(sensitive, true)
+      assert.equal(vercel.value(project, 'FG_OPERATOR_TOKEN', 'preview'), undefined)
+    }
+    assert.equal(vercel.read().log.filter((line) => line.startsWith('redeploy ')).length, 2)
+    assert.equal(result.stdout.match(new RegExp(token, 'g')).length, 1)
+    assert.ok(result.stdout.lastIndexOf('.vercel.app') < result.stdout.indexOf(token))
+    // each is another
+    assert.notEqual(shown(await make(root, vercel)), token)
+  })
+
+  test('takes the place of one set readable, with nothing of it left', async () => {
+    const root = taking({ monolith: true })
+    const readable = { value: 'x'.repeat(40), sensitive: false, plain: true, updatedAt: 0 }
+    const vercel = await fakeVercel({ 'acme-core': { FG_OPERATOR_TOKEN: { production: readable } } })
+    vercel.deploy()
+    const token = shown(await make(root, vercel))
+    const now = vercel.value('acme-core', 'FG_OPERATOR_TOKEN')
+    assert.deepEqual([now.value, now.sensitive], [token, true])
+    const { log } = vercel.read()
+    assert.ok(log.indexOf('env remove FG_OPERATOR_TOKEN production acme-core') < log.indexOf('env add FG_OPERATOR_TOKEN production acme-core'))
+  })
+
+  test('is not left behind, nor shown, where Vercel keeps it readable after all', async () => {
+    const root = taking({ monolith: true })
+    const vercel = await fakeVercel({ 'acme-core': {} }, { policy: 'readable' })
+    vercel.deploy()
+    const result = await make(root, vercel)
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /did not keep FG_OPERATOR_TOKEN in acme-core as a sensitive variable, so it was removed/)
+    assert.equal(vercel.value('acme-core', 'FG_OPERATOR_TOKEN'), undefined)
+    assert.equal(shown(result), undefined)
+    assert.ok(!vercel.read().log.some((line) => line.startsWith('redeploy ')))
+  })
+
+  test('is not shown when production could not be redeployed with it', async () => {
+    const root = taking({ monolith: true })
+    const vercel = await fakeVercel({ 'acme-core': {} })
+    vercel.deploy()
+    vercel.failing('acme-core')
+    const result = await make(root, vercel)
+    assert.equal(result.status, 1)
+    assert.equal(shown(result), undefined)
+  })
+
+  test('waits for a deployment of your own when told to, asks first, and is for apps that take it', async () => {
+    const root = taking({ monolith: true })
+    const vercel = await fakeVercel({ 'acme-core': {} })
+    vercel.deploy()
+    const asked = await fgDist(root, ['env', 'operator-token'], vercel.env)
+    assert.equal(asked.status, 1)
+    assert.match(asked.stdout, /Pass --yes/)
+    assert.equal(vercel.value('acme-core', 'FG_OPERATOR_TOKEN'), undefined)
+    const waiting = await make(root, vercel, '--no-redeploy')
+    assert.match(waiting.stdout, /from the next production deployment on/)
+    assert.ok(shown(waiting))
+    assert.ok(!vercel.read().log.some((line) => line.startsWith('redeploy ')))
+    assert.match((await make(distribution({ monolith: true }), vercel)).stdout, /No app here takes FG_OPERATOR_TOKEN/)
   })
 })
 
@@ -971,6 +1228,30 @@ describe('slot pointers', () => {
     assert.equal(pointerVariable('FG_ID_SERVICE_MEMBERS_SECRET'), 'FG_ID_SERVICE_MEMBERS_ROTATION')
     assert.equal(pointerVariable('ACME_API_TOKEN'), 'ACME_API_ROTATION')
     assert.deepEqual(secretValues('FG_X_SECRET', { FG_X_SECRET_A: 'a', FG_X_SECRET_B: 'b', FG_X_ROTATION: 'B' }), ['b', 'a'])
+  })
+
+  test('say which value is for what', () => {
+    const of = (slots, pointer, plain) =>
+      secretsOf('X_SECRET', {
+        ...Object.fromEntries([...slots].map((slot) => [`X_SECRET_${slot}`, slot.toLowerCase()])),
+        ...(pointer ? { X_ROTATION: pointer } : {}),
+        ...(plain ? { X_SECRET: plain } : {}),
+      })
+    assert.deepEqual(of('ABC', 'B'), { current: 'b', retired: ['a'], upcoming: ['c'] })
+    assert.deepEqual(of('ABC', 'C'), { current: 'c', retired: ['b'], upcoming: ['a'] })
+    assert.deepEqual(of('ABC', 'A'), { current: 'a', retired: ['c'], upcoming: ['b'] })
+    // just set up; and from when there were two, whichever was in use
+    assert.deepEqual(of('BC', 'B'), { current: 'b', retired: [], upcoming: ['c'] })
+    assert.deepEqual(of('AB', 'A'), { current: 'a', retired: ['b'], upcoming: [] })
+    assert.deepEqual(of('AB', 'B'), { current: 'b', retired: ['a'], upcoming: [] })
+    // set by hand, several, with the first slot handed out, and kept for one rotation
+    assert.deepEqual(of('', undefined, 'new old'), { current: 'new', retired: ['old'], upcoming: [] })
+    assert.deepEqual(of('B', undefined, 'hand'), { current: 'hand', retired: [], upcoming: ['b'] })
+    assert.deepEqual(of('BC', 'B', 'hand'), { current: 'b', retired: ['hand'], upcoming: ['c'] })
+    // nothing pointed at is no secret; a pointer at nothing falls back
+    assert.deepEqual(of('B'), { current: undefined, retired: [], upcoming: [] })
+    assert.deepEqual(of('A', 'B'), { current: 'a', retired: [], upcoming: [] })
+    assert.deepEqual(of('', 'B'), { current: undefined, retired: [], upcoming: [] })
   })
 
   test('may not come out alike for two secrets an app rotates', () => {

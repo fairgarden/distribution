@@ -18,18 +18,21 @@ import {
 } from './env.ts'
 import {
   applyCatchUp,
+  applyOperatorToken,
   applyPreviewMigrations,
   applyRotation,
   applySetup,
   MIGRATE_VARIABLE,
   missingRemotely,
+  OPERATOR_VARIABLE,
   planCatchUp,
+  planOperatorToken,
   planPreviewMigrations,
   planRotation,
   planSetup,
   remotesOf,
 } from './env-vercel.ts'
-import { productionDeployment } from './vercel.ts'
+import { productionDeployment, redeploy } from './vercel.ts'
 import { writeRotationWorkflow } from './workflows.ts'
 import { toolRelease, writeDistributionChecks, writeDistributionWorkflow, writeWorkflows } from './workflows.ts'
 import { writeOverrides } from './overrides.ts'
@@ -112,6 +115,7 @@ Commands:
   env setup            Add what each deployment's Vercel project lacks: secrets generated, the rest asked
   env rotate [var...]  Rotate the generated secrets with no downtime, and redeploy production
   env workflow         Write the workflow that rotates them every month
+  env operator-token   Make a token that has a running app do one thing, once, and redeploy production with it
   env preview-migrations on|off
                        Whether preview builds migrate their databases: on once each preview has its own
   inherit              Add the modules the distribution this extends ships, and this does not
@@ -163,9 +167,9 @@ Options:
   --status             What has run and what is pending, changing nothing (migrate)
   --rollback           Roll back the latest migration, --steps N of them, or all after --to TAG (migrate)
   --steps <n>          How many to roll back (migrate --rollback)
-  --environment <env>  Vercel environment, production or preview: check and setup do both by default, rotate production (env)
-  --no-redeploy        Rotate without redeploying production (env rotate)
-  --yes                Go ahead without asking first (env rotate, env preview-migrations on)
+  --environment <env>  Vercel environment, production or preview: check and setup do both by default, the rest production (env)
+  --no-redeploy        Leave production to be redeployed by you (env rotate, env operator-token)
+  --yes                Go ahead without asking first (env rotate, env operator-token, env preview-migrations on)
 `
 
 interface Args {
@@ -1777,8 +1781,8 @@ const envCommand = async (args: Args): Promise<number> => {
   // Every preview is checked as it builds too, so setting up — or checking —
   // one environment unasked would leave the other's builds to fail.
   const environments = args.environment ? [args.environment] : ['production', 'preview']
-  if (!['check', 'setup', 'rotate', 'workflow', 'preview-migrations'].includes(action)) {
-    throw new Error(`env takes check, setup, rotate, workflow or preview-migrations, not ${action}.`)
+  if (!['check', 'setup', 'rotate', 'workflow', 'operator-token', 'preview-migrations'].includes(action)) {
+    throw new Error(`env takes check, setup, rotate, workflow, operator-token or preview-migrations, not ${action}.`)
   }
 
   // The build's own check: what this deployment is about to run with.
@@ -1999,7 +2003,48 @@ const envCommand = async (args: Args): Promise<number> => {
     return 0
   }
 
-  throw new Error(`env takes check, setup, rotate, workflow or preview-migrations, not ${action}.`)
+  if (action === 'operator-token') {
+    const taking = planOperatorToken(await remotesIn(environment))
+    if (taking.length === 0) {
+      process.stdout.write(`No app here takes ${OPERATOR_VARIABLE}.\n`)
+      return 0
+    }
+    const projects = taking.map(({ target }) => target.project).join(' and ')
+    if (args.dryRun) {
+      process.stdout.write(`Dry run: would set ${OPERATOR_VARIABLE} in ${projects}, for ${environment}.\n`)
+      return 0
+    }
+    const redeploying = environment === 'production' && args.redeploy
+    if (!args.yes) {
+      const answer = await prompt(`Set a new ${OPERATOR_VARIABLE} in ${projects}${redeploying ? ', and redeploy production' : ''}? [y/N] `)
+      if (!/^y(es)?$/i.test(answer ?? '')) {
+        process.stdout.write(answer === undefined ? 'Pass --yes to go ahead without being asked.\n' : 'Nothing set.\n')
+        return answer === undefined ? 1 : 0
+      }
+    }
+    const token = await applyOperatorToken(taking, environment)
+    process.stdout.write(`Set in ${projects}, where nobody can read it back.\n`)
+    let live = false
+    if (redeploying) {
+      for (const { target } of taking) {
+        const deployed = await productionDeployment(target)
+        if (!deployed) {
+          process.stdout.write(`${target.project}  nothing in production to redeploy\n`)
+          continue
+        }
+        process.stdout.write(`${target.project}  redeploying production…\n`)
+        process.stdout.write(`${target.project}  ${(await redeploy(target, deployed.id)) || 'redeployed'}\n`)
+        live = true
+      }
+    }
+    // Last, so that it is only ever seen once it is good for something.
+    process.stdout.write(
+      `\nThe token, shown this once. Each app takes it for one thing, once${live ? '' : `, from the next ${environment} deployment on`}:\n\n  ${token}\n\n`
+    )
+    return 0
+  }
+
+  throw new Error(`env takes check, setup, rotate, workflow, operator-token or preview-migrations, not ${action}.`)
 }
 
 main().then(

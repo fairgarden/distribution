@@ -114,42 +114,56 @@ pnpm dist env rotate
 ```
 
 A secret is never read back, so rotating cannot keep the old value by reading
-it. A rotated secret has two slots instead, `NAME_A` and `NAME_B`, both
-sensitive, and a pointer — a letter, and no secret — says which is in use. The
-pointer is named from the secret without the parts that read as a secret's,
-and `_ROTATION`: `FG_MEMBERS_ROTATION` for `FG_MEMBERS_SECRET`. Named after it,
-it would be a readable variable that looks like a secret, which Vercel flags.
-The app signs and sends with that one and accepts both. Rotating writes a new
-value into the other slot, over the one from two rotations ago, then points at
-it. So a session sealed, or a sign-in begun, just before a rotation still works
-after it — until the next one.
+it. A rotated secret has three slots instead, `NAME_A`, `NAME_B` and `NAME_C`,
+all sensitive and taken in turn, and a pointer — a letter, and no secret — says
+which is in use. The pointer is named from the secret without the parts that
+read as a secret's, and `_ROTATION`: `FG_MEMBERS_ROTATION` for
+`FG_MEMBERS_SECRET`. Named after it, it would be a readable variable that looks
+like a secret, which Vercel flags. With the pointer at B:
 
-A secret two apps share is rotated where it is checked first, and redeployed,
-before what sends it: then there is no moment one side has a value the other
-does not. In a monolith both apps read the one variable, so one redeploy does.
-Production is redeployed after each step — the deployment serving it now, so an
-instant rollback is kept, not undone.
+| Slot | | Encrypts, signs, sends | Decrypts, is accepted |
+| --- | --- | --- | --- |
+| A | the one before | no | yes |
+| B | in use | yes | yes |
+| C | the next | no, not yet | yes |
 
-Which slot is in use is the one set most recently, which Vercel says of any
+Rotating moves the pointer to C, and puts the value to follow it in A, over the
+one whose time is over. So the value that comes into use is one every deployment
+made since the last rotation has accepted all along: whatever the new deployment
+seals, the one it replaces can read, should it be rolled back to. And a session
+sealed, or a sign-in begun, just before a rotation still works after it — until
+the next one.
+
+Vercel moves production to a deployment all at once, so one redeploy does it,
+of the deployment serving now: an instant rollback is kept, not undone. A secret
+with no next value waiting — set by hand, or from when there were two slots — is
+given one as it is rotated. Where two projects share such a secret, the one that
+checks it is redeployed before the one that sends it.
+
+Which slot is in use is told from when each was set, which Vercel says of any
 variable: the API lists the pointer encrypted, or — where a team policy makes
 every variable sensitive (Team Settings → Security & Privacy) — not at all, so
-it is never read. A secret set by hand
-as plain `NAME` is still accepted beside the slots the first rotation starts,
-and the next one removes it. Name variables to rotate only those, and the ones
-tied to them; a name that is not a rotated secret is an error, not a rotation
-of nothing.
+it is never read. The next value is always the last thing written. A secret set
+by hand as plain `NAME` is still accepted beside the slots the first rotation
+starts, and the next one removes it. Name variables to rotate only those, and
+the ones tied to them; a name that is not a rotated secret is an error, not a
+rotation of nothing.
 
 A slot is chosen from each project's settings, which production runs only once
 it is redeployed. So rotating first redeploys any project whose production was
 made before one of its secrets last changed — a rotation that stopped before
 redeploying it, or an instant rollback to before one — where the secret is
-checked before where it is sent. Then the new value goes into the slot nothing
+checked before where it is sent. Then the next value goes into a slot nothing
 live sends from. With `--no-redeploy` it refuses instead, and says which to
 redeploy first: deploy between rotations you run that way.
 
 A session sealed with a value lasts until the second rotation after it, so
 rotate less often than a session lasts, or people are signed out. Members'
 sessions last 12 hours; monthly is well clear of it.
+
+What an app keeps for longer than that, it seals again itself, with the value
+now in use, before the rotation after: the id service and members do, with the
+[keys in their databases](https://github.com/fairgarden/id/blob/main/docs/app/%28lib%29/overview/keys/page.mdx).
 
 ```bash
 pnpm dist env workflow
@@ -158,6 +172,84 @@ pnpm dist env workflow
 Writes `.github/workflows/rotate-secrets.yml`, which rotates on the 1st of every
 month and on demand. It signs in to Vercel with `VERCEL_TOKEN`, an Actions
 secret of the repository.
+
+## After a leak
+
+Rotate three times, one after another, naming the secret:
+
+```bash
+pnpm dist env rotate FG_MEMBERS_SECRET
+```
+
+Whoever read one of its values from a deployment read all three. The first
+rotation only moves on to the next of those; the second, to a value they do not
+have; and after the third none of theirs is accepted any more. Each waits for
+production to be redeployed. What was sealed before the first is not accepted
+after it all either, so people sign in again.
+
+## Having a running app do something, once
+
+```bash
+pnpm dist env operator-token
+```
+
+Some things only a running app can do, as it alone has its secrets and its
+database: replace its keys after a leak, say. This makes a token that has it do
+one, for nobody needs to be given either to ask:
+
+1. A random value is set as `FG_OPERATOR_TOKEN` in each project with an app that
+   takes it. It is a sensitive variable, which nobody can read back; one that
+   was there as a readable variable is removed first, and if Vercel will not
+   keep this one sensitive it is removed too, and nothing is shown.
+2. Production is redeployed, since a deployment has the variables it was made
+   with. With `--no-redeploy`, it waits for a deployment of yours.
+3. The token is shown, once.
+
+Send it to the app as a bearer token, with what to do:
+
+```bash
+read -rs TOKEN                       # paste it: kept out of the shell's history
+curl -X POST https://example.org/id/api/v1alpha1/keyrotations \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{ "spec": { "retire": true, "allTenants": true } }'
+```
+
+Each app does one thing with a token, and keeps a digest of it to refuse it ever
+after, so there is nothing to clean up. For another, make another. One that was
+refused or failed is still good. Apps in one project share it: each takes it
+once.
+
+What can be asked is each app's to say: the
+[id service](https://github.com/fairgarden/id/blob/main/docs/app/%28lib%29/overview/keys/page.mdx)
+and members replace their keys. An app declares the variable to take it:
+
+```json
+"FG_OPERATOR_TOKEN": { "description": "Has the running service do one thing, once.", "sensitive": true }
+```
+
+Anywhere but on Vercel, set it however secrets are set there — in a Kubernetes
+`Secret`, never a `ConfigMap` — to the likes of `openssl rand -base64 32`, and
+roll it out.
+
+## Rotating anywhere else
+
+`env rotate` is for Vercel. The slots and the pointer are only variables, though,
+and the apps read them the same way wherever they run. Where a release takes a
+while to reach everything — several regions, a Kubernetes cluster replacing its
+pods one by one — old and new serve side by side, perhaps for hours. The slots
+allow for it, as long as a value is everywhere before it is used:
+
+1. **Hand out the next value.** Put it in the slot after the one in use, and
+   roll that out everywhere. Nothing uses it: it is only accepted.
+2. **Start using it.** Once every replica in every region has it, and not
+   before, move the pointer, and roll that out. However long it takes, replicas
+   on either side of it read what the others seal.
+3. **Let the one before go.** Once nothing is sealed with it any more, its slot
+   is free for the next value, which is step 1 again.
+
+Step 1 can be part of the rotation before, as `env rotate` has it. Take care not
+to do it before step 2 has reached everything, as that is when the last replica
+stops using the slot before.
 
 ## Migrating previews
 
@@ -199,7 +291,7 @@ Under `fairgarden.env` in its `package.json`:
 | `required` | `deployed` — any deployment — or `production` alone; otherwise optional |
 | `sensitive` | a secret nobody should read back; every generated one is too |
 | `generate` | `secret`: `setup` makes it, and `rotate` can replace it |
-| `rotate` | kept in two slots and a pointer, which the app reads with `@fairgarden/distribution/secrets` |
+| `rotate` | kept in three slots and a pointer, which the app reads with `@fairgarden/distribution/secrets` |
 | `value` | what it is set to; nothing to ask |
 | `example` | shown when it is asked for |
 | `unless` | not needed when any of these variables is set |

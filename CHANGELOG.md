@@ -17,6 +17,9 @@
 - A scaffolded monolith and module ignore `.next-*`, the dist dirs of builds given their own with `NEXT_DIST_DIR` ([#14](https://github.com/fairgarden/distribution/pull/14))
 - The workflows it writes install with `--frozen-lockfile` alone, so a module without a lockfile of its own fails CI instead of resolving afresh ([#13](https://github.com/fairgarden/distribution/pull/13))
 - Build the docs on `@fairgarden/design` 0.1.0-alpha.4 ([#17](https://github.com/fairgarden/distribution/pull/17))
+- **Breaking:** a rotated secret has three slots, `_A`, `_B` and `_C`: the one before, the one in use, and the next, which apps accept but do not use until the pointer reaches it. `pnpm dist env rotate` moves to a value every deployment since the last rotation has accepted, so one it replaces can still read what it seals, and projects sharing a secret need one redeploy each. A secret with two slots gets its third the next time it is rotated. Update the apps first: one built on an earlier version does not know slot C ([#20](https://github.com/fairgarden/distribution/pull/20))
+- `pnpm dist env operator-token` makes a token that has a running app do one thing, once: set as a sensitive variable, `FG_OPERATOR_TOKEN`, in each project with an app that takes it, deployed, and shown once ([#20](https://github.com/fairgarden/distribution/pull/20))
+- `secretsOf`, from `@fairgarden/distribution/secrets`, says what each value of a secret is for: `current`, `retired` and `upcoming`. `secretValues` gives them all, as before ([#20](https://github.com/fairgarden/distribution/pull/20))
 
 ## 0.1.0-alpha.7
 
