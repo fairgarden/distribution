@@ -2,6 +2,8 @@
 
 ## 0.1.0-alpha.9
 
+- `withBrand` builds the site's name and logos into an app, from the distribution's `brand/`, and `builtBrand` reads them: in the first HTML, with no app asking another. For a deployment of one site ([#22](https://github.com/fairgarden/distribution/pull/22))
+
 ## 0.1.0-alpha.8
 
 - `pnpm dist env` talks to Vercel's REST API instead of parsing the Vercel CLI's output, signed in with `VERCEL_TOKEN` or the CLI's saved login: the CLI now refuses to remove a variable without a person confirming it, which broke rotation, and lists encrypted values as ciphertext. The rotation workflow no longer installs the CLI ([#16](https://github.com/fairgarden/distribution/pull/16))
