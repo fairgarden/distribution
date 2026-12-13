@@ -59,11 +59,11 @@ export interface FoundBrand {
 }
 
 /**
- * The `brand/` for what is built in `from`: beside it, or in a folder above, as
- * a distribution has it for every app. The name and the logos are each from the
- * nearest that has any, so an app with a logo of its own still goes by the
- * distribution's name. Found on disk rather than by git, which a build host may
- * not have, and which stops at a submodule.
+ * The `brand/` for what is built in `from`: beside it, or two folders up, at the
+ * root of the distribution that has it as `apps/members`. The name and the logos
+ * are each from the nearer that has any, so an app with a logo of its own still
+ * goes by the distribution's name. Nowhere else, as what is above a repository
+ * is somebody else's: one with a name and no logo has no logo.
  *
  * `FG_BRAND_DIR` names one folder to look in instead, or `none`, as an app's own
  * tests do, wherever they run.
@@ -76,10 +76,7 @@ export const findBrand = (from: string, named = process.env.FG_BRAND_DIR?.trim()
     if (!existsSync(dir)) throw new BrandError(`FG_BRAND_DIR is ${named}, and there is no ${dir}.`)
     folders.push(dir)
   } else {
-    for (let dir = path.resolve(from); ; dir = path.dirname(dir)) {
-      folders.push(path.join(dir, FOLDER))
-      if (path.dirname(dir) === dir) break
-    }
+    folders.push(path.resolve(from, FOLDER), path.resolve(from, '..', '..', FOLDER))
   }
   const name = folders.find((folder) => existsSync(path.join(folder, 'brand.json')))
   const logos = folders.find((folder) => isPicture(folder, 'logo') || servicesIn(folder).length > 0)

@@ -59,6 +59,19 @@ describe('the brand a build is given', () => {
     assert.deepEqual(findBrand(at('apps', 'other')), { name: at('brand'), logos: at('brand') })
   })
 
+  it('is never from above the distribution, nor from a folder between', () => {
+    // As `root` is the distribution here, so is `outer/acme` in this one.
+    put('outer/brand/brand.json', '{"name":"Somebody Else"}')
+    put('outer/brand/logo.svg', SVG('0 0 9 9'))
+    put('outer/acme/apps/brand/logo.svg', SVG('0 0 9 9'))
+    put('outer/acme/apps/members/package.json', '{}')
+    const inside = at('outer', 'acme', 'apps', 'members')
+    assert.equal(findBrand(inside), undefined)
+    put('outer/acme/brand/brand.json', '{"name":"Acme"}')
+    assert.deepEqual(findBrand(inside), { name: at('outer', 'acme', 'brand'), logos: undefined })
+    assert.equal(readBrand(findBrand(inside)).brand.site, null)
+  })
+
   it('is the folder FG_BRAND_DIR names instead, or none', () => {
     put('brand/brand.json', '{"name":"Acme"}')
     process.env.FG_BRAND_DIR = 'none'
