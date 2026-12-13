@@ -1,5 +1,7 @@
 # Changelog
 
+## 0.1.0-alpha.9
+
 ## 0.1.0-alpha.8
 
 - `pnpm dist env` talks to Vercel's REST API instead of parsing the Vercel CLI's output, signed in with `VERCEL_TOKEN` or the CLI's saved login: the CLI now refuses to remove a variable without a person confirming it, which broke rotation, and lists encrypted values as ciphertext. The rotation workflow no longer installs the CLI ([#16](https://github.com/fairgarden/distribution/pull/16))
