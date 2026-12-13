@@ -18,6 +18,14 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./brand": {
+      "types": "./dist/brand.d.ts",
+      "default": "./dist/brand.js"
+    },
+    "./with-brand": {
+      "types": "./dist/with-brand.d.ts",
+      "default": "./dist/with-brand.js"
+    },
     "./migrations": {
       "types": "./dist/migrations.d.ts",
       "default": "./dist/migrations.js"

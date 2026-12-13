@@ -1,0 +1,80 @@
+# Name and logos
+
+What a site is called, and the logos on it, are files in the distribution, built
+into every app it deploys.
+
+```
+brand/
+  brand.json            the site's name: { "name": "Acme" }
+  logo.svg              its logo
+  logo-dark.svg         for dark pages, if the first does not do there
+  members/logo.svg      a service's own, by its client ID
+```
+
+Each logo is an SVG with a `viewBox`, or a PNG with a transparent background. The
+name can be another in some languages:
+
+```json
+{ "name": { "en": "Acme", "es": "Acme Mundial" } }
+```
+
+One that cannot be used fails the build, which says what is wrong with it.
+
+## In an app
+
+Wrap the Next.js config, outermost:
+
+```ts
+// next.config.ts
+import { withBrand } from '@fairgarden/distribution/with-brand'
+
+export default withBrand(nextConfig)
+```
+
+Then ask for the site's name and the app's logo, by its client ID, wherever a page
+is made:
+
+```ts
+import { builtBrand } from '@fairgarden/distribution/brand'
+
+const brand = builtBrand('events', locale)
+// { name: 'Acme', logo: { light: { url: '/brand/….svg', width: 40, height: 40 }, dark: null } }
+```
+
+Both are in the bundle, so they are in the first HTML, and no app asks another for
+them. The pictures are copied into `public/brand/`, named by what is in them, so a
+browser keeps each for good. Leave that folder out of git:
+
+```
+/public/brand
+```
+
+In a monolith the apps share one copy, at the top of the site.
+
+## One site, or many
+
+This is for a deployment of one site, which `FG_TENANT` names when it is built. One
+that serves many has a name and logos for each, which the id service keeps.
+`builtBrand` is then `undefined`, as it is for a build with no `brand/`: ask the id
+service instead, at `brands/<client ID>` in its API.
+
+## Where it is found
+
+In `brand/` beside the app, or in the nearest folder above that has one.
+
+| Variable | |
+| --- | --- |
+| `FG_BRAND_DIR` | another folder, or `none` |
+| `FG_ID_NAME` | a name to go before the one in `brand.json`: set it for every app that is built, or they will not agree |
+
+Turbo has to know that a build reads it, or it answers with an older one. For each
+app that is built, in the distribution's `turbo.json`:
+
+```json
+"inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/brand/**"],
+"outputs": [".next/**", "!.next/cache/**", "public/brand/**"],
+"env": ["FG_ID_NAME", "FG_BRAND_DIR"]
+```
+
+A distribution made with [`init`](/commands/init) has the first two for its
+monolith.
