@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { declaredMigrations, VARIABLE, type Migrations } from './migrations.ts'
-import { pointerVariable, SLOTS, slotVariable } from './secrets.ts'
+import { isSlot, pointerVariable, SLOTS, slotVariable } from './secrets.ts'
 import { composesApps, packageDir } from './packages.ts'
 import { submodules, uninitialised } from './submodules.ts'
 
@@ -32,9 +32,9 @@ export interface EnvDeclaration {
   /** A random value, which `setup` makes and `rotate` replaces. */
   generate?: 'secret'
   /**
-   * Kept in two slots, `NAME_A` and `NAME_B`, with a pointer saying which
-   * is in use (see secrets.ts): the app accepts both, so rotating one — a new
-   * value in the other slot, never reading the old — fails nothing signed or
+   * Kept in three slots, `NAME_A` to `NAME_C`, with a pointer saying which is
+   * in use (see secrets.ts): the app accepts them all, so rotating one — on to
+   * a value handed out before, never reading any — fails nothing signed or
    * sent with it during the switch.
    */
   rotate?: boolean
@@ -249,8 +249,8 @@ export const requirementsFor = (
       // Mounted beside that package in this deployment, the app works it out.
       if (declaration.unlessMounted && here.has(app.name) && here.has(declaration.unlessMounted)) continue
       const known = found.get(variable)
-      // A rotated secret is set by hand, or in either slot.
-      const anyOf = declaration.rotate ? [variable, slotVariable(variable, 'A'), slotVariable(variable, 'B')] : [variable]
+      // A rotated secret is set by hand, or in any slot.
+      const anyOf = declaration.rotate ? [variable, ...SLOTS.map((slot) => slotVariable(variable, slot))] : [variable]
       if (known) {
         assertAgree(variable, known, app.name, declaration)
         known.apps.push(app.name)
@@ -305,7 +305,7 @@ const rotatedIsSet = (env: Env, variable: string): boolean => {
   if (isSet(env, variable)) return true
   const pointer = env[pointerVariable(variable)]?.trim()
   if (pointer === UNREADABLE) return SLOTS.some((slot) => isSet(env, slotVariable(variable, slot)))
-  return (pointer === 'A' || pointer === 'B') && isSet(env, slotVariable(variable, pointer))
+  return isSlot(pointer) && isSet(env, slotVariable(variable, pointer))
 }
 
 /** The requirements `env` does not meet. */

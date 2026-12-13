@@ -22,7 +22,7 @@ import {
   type VercelProject,
   type VercelVariable,
 } from './vercel.ts'
-import { otherSlot, pointerVariable, SLOTS, slotVariable, type Slot } from './secrets.ts'
+import { isSlot, nextSlot, pointerVariable, SLOTS, slotVariable, type Slot } from './secrets.ts'
 
 /**
  * Setting up and rotating a distribution's variables on Vercel.
@@ -182,19 +182,30 @@ const shareKey = (groups: Map<string, string[]>, remote: Remote, name: string): 
   return group.length > 1 ? group[0] : `${remote.at}\0${name}`
 }
 
+/** Whether a group can move to a slot with nothing written: each has its value there, and some have yet to use it. */
+const isWaiting = (members: Member[], slot: Slot): boolean => {
+  const states = members.map((member) => slotsIn(member.remote.existing, member.name))
+  return states.every(({ current, next }) => current === slot || next === slot) && states.some(({ next }) => next === slot)
+}
+
+/** The first slot a secret is put in. What it is followed by goes into C, so C being set says there are three. */
+const FIRST: Slot = 'B'
+
 /**
- * The slot a group's new value goes into: one no sender of it is using, so
- * nothing that sends the secret has its value overwritten while what checks
- * it could still be accepting only that. After a rotation that stopped between
- * the side that checks and the side that sends, that is the slot it was
- * finishing. Senders on different slots leave no slot safe for all of them.
+ * The slot a group moves to: the one after what its senders use, so nothing
+ * that sends the secret has its value overwritten while what checks it could
+ * still be accepting only that. After a rotation that stopped between them,
+ * that is the slot it was finishing, so long as it waits in the rest of them.
+ * Senders on different slots otherwise leave none safe for them all.
  */
 const targetSlot = (members: Member[]): Slot => {
   const using = (list: Member[]) =>
-    [...new Set(list.map((member) => currentSlot(member.remote.existing, member.name)).filter(Boolean))] as Slot[]
+    [...new Set(list.map((member) => slotsIn(member.remote.existing, member.name).current).filter(isSlot))]
   const senders = members.filter((member) => !member.verifies)
   const sending = using(senders)
   if (sending.length > 1) {
+    const reached = sending.find((slot) => isWaiting(members, slot))
+    if (reached) return reached
     throw new Error(
       `${senders.map((member) => `${member.name} in ${member.remote.target.project}`).join(' and ')} send one secret ` +
         'from different slots, so no slot is free in all of them: a rotation stopped between them. Point every ' +
@@ -202,7 +213,7 @@ const targetSlot = (members: Member[]): Slot => {
     )
   }
   const current = sending[0] ?? using(members)[0]
-  return current ? otherSlot(current) : 'A'
+  return current ? nextSlot(current) : FIRST
 }
 
 export interface Remote {
@@ -283,44 +294,91 @@ export interface Write {
   exists: boolean
 }
 
+/** Where a rotated secret has got to in a project. */
+export interface SlotState {
+  /** The slot in use: undefined for one set by hand, or not at all. */
+  current: Slot | undefined
+  /** The slot handed out to be used after it, if that has been done. */
+  next: Slot | undefined
+}
+
 /**
- * The slot a rotated secret is using in a project, or undefined for one set by
- * hand, or not at all. The pointer says, where it can be read; the API lists
- * it encrypted, or not at all where a team policy made it sensitive, and then
- * the slot set most recently is the one — Vercel says when each was set,
- * sensitive or not. With no pointer, no
- * slot is in use, whatever is in one: a setup that stopped short of pointing
- * at it left a value nothing ever read.
+ * Which slot a rotated secret uses in a project, and whether the next has been
+ * handed out. The pointer says, where it can be read; the API lists it
+ * encrypted, or not at all where a team policy made it sensitive, so it is
+ * told from when each was set, which Vercel says of any variable, sensitive or
+ * not. The pointer moves to a slot, and then the next is handed out: a slot
+ * newer than the pointer is the next, and what it is after is in use. With
+ * none newer, the newest is in use and nothing has been handed out since.
+ *
+ * With no pointer no slot is in use, whatever is in one: the secret is set by
+ * hand with the first slot handed out beside it, or a setup stopped short of
+ * pointing at it and nothing ever read it.
  */
-export const currentSlot = (existing: Map<string, VercelVariable>, name: string): Slot | undefined => {
-  const variable = existing.get(pointerVariable(name))
-  if (!variable) return undefined
-  const pointer = variable.value?.trim()
-  if (pointer === 'A' || pointer === 'B') return pointer
-  // Readable, and naming no slot.
-  if (variable.value !== undefined) return undefined
-  const set = SLOTS.filter((slot) => existing.has(slotVariable(name, slot)))
-  if (set.length === 0) return undefined
-  return set.reduce((newest, slot) =>
-    existing.get(slotVariable(name, slot))!.updatedAt > existing.get(slotVariable(name, newest))!.updatedAt ? slot : newest
+export const slotsIn = (existing: Map<string, VercelVariable>, name: string): SlotState => {
+  const setAt = (slot: Slot) => existing.get(slotVariable(name, slot))?.updatedAt
+  const set = SLOTS.filter((slot) => setAt(slot) !== undefined)
+  const newest = set.reduce<Slot | undefined>(
+    (latest, slot) => (latest === undefined || setAt(slot)! > setAt(latest)! ? slot : latest),
+    undefined
   )
+  const variable = existing.get(pointerVariable(name))
+  if (!variable) {
+    return { current: undefined, next: existing.has(name) && newest === FIRST ? FIRST : undefined }
+  }
+  const handedOut = newest !== undefined && setAt(newest)! > variable.updatedAt ? newest : undefined
+  const pointer = variable.value?.trim()
+  if (variable.value !== undefined) {
+    // Readable, if it names a slot at all.
+    const current = isSlot(pointer) ? pointer : undefined
+    return { current, next: current && handedOut === nextSlot(current) ? handedOut : undefined }
+  }
+  if (handedOut === undefined) return { current: newest, next: undefined }
+  // The one it is after, skipping a slot that was never set.
+  const before = [nextSlot(nextSlot(handedOut)), nextSlot(handedOut)].find((slot) => set.includes(slot))
+  return { current: before, next: before && nextSlot(before) === handedOut ? handedOut : undefined }
 }
 
 /** Whether a secret is set in a project, by hand or in a slot. */
 const isPresent = (existing: Map<string, VercelVariable>, name: string): boolean =>
   existing.has(name) || SLOTS.some((slot) => existing.has(slotVariable(name, slot)))
 
-/** A new value into `slot`, and the pointer at it: nothing read. */
-const intoSlot = (remote: Remote, name: string, slot: Slot, value: string): Write[] => [
-  {
-    remote,
-    variable: slotVariable(name, slot),
-    value,
-    sensitive: true,
-    exists: remote.existing.has(slotVariable(name, slot)),
-  },
-  // A letter, not a secret: it can stay readable.
-  { remote, variable: pointerVariable(name), value: slot, sensitive: false, exists: remote.existing.has(pointerVariable(name)) },
+/** A value into a slot: nothing read, and nothing using it until the pointer is at it. */
+const handOut = (remote: Remote, name: string, slot: Slot, value: string): Write => ({
+  remote,
+  variable: slotVariable(name, slot),
+  value,
+  sensitive: true,
+  exists: remote.existing.has(slotVariable(name, slot)),
+})
+
+/** The pointer at a slot, which is then in use. A letter, not a secret: it can stay readable. */
+const pointAt = (remote: Remote, name: string, slot: Slot): Write => ({
+  remote,
+  variable: pointerVariable(name),
+  value: slot,
+  sensitive: false,
+  exists: remote.existing.has(pointerVariable(name)),
+})
+
+/** The new values of a group, alike wherever it is set: where it moves to, and what comes after that. */
+interface Chosen {
+  slot: Slot
+  value: string
+  following: string
+}
+
+const choose = (slot: Slot): Chosen => ({ slot, value: newSecret(), following: newSecret() })
+
+/**
+ * Have a secret use a slot, putting its value there unless one is waiting, and
+ * hand out the one to follow it. In this order, which is what says which slot
+ * is which where none of them can be read: see `slotsIn`.
+ */
+const into = (remote: Remote, name: string, { slot, value, following }: Chosen, waiting = false): Write[] => [
+  ...(waiting ? [] : [handOut(remote, name, slot, value)]),
+  pointAt(remote, name, slot),
+  handOut(remote, name, nextSlot(slot), following),
 ]
 
 export interface SetupPlan {
@@ -334,10 +392,11 @@ export interface SetupPlan {
 /**
  * What setting up `environment` adds: every variable a deployment has to have
  * and its project does not. A generated secret goes into its first slot, one
- * value for every variable `sameAs` ties to it. None of it is read: where some
- * of a tied group is set already, the whole group moves to a new value in its
- * next slot — which each side still accepts the old one beside — rather than
- * match a value nobody can see. A fixed value is set as it is; anything else
+ * value for every variable `sameAs` ties to it, and the one to follow it is
+ * handed out beside it. None of it is read: where some of a tied group is set
+ * already, the whole group moves to a new value in its next slot — which each
+ * side still accepts the old one beside — rather than match a value nobody can
+ * see. A fixed value is set as it is; anything else
  * is asked for, or left unresolved.
  */
 export const planSetup = async (
@@ -347,7 +406,7 @@ export const planSetup = async (
 ): Promise<SetupPlan> => {
   const groups = tiesIn(remotes)
   const rotated = rotatedOf(everyApp(remotes))
-  const decided = new Map<string, { value: string; slot: Slot }>()
+  const decided = new Map<string, Chosen>()
   const plan: SetupPlan = { writes: [], notes: [], unresolved: [] }
   // A tied secret moved with its group is not written again as missing.
   const repaired = new Set<string>()
@@ -372,18 +431,18 @@ export const planSetup = async (
               .filter((tied) => declares(everyApp(remotes), each, tied) && isPresent(each.existing, tied))
               .map((tied): Member => ({ remote: each, name: tied, verifies: Boolean(rotated.get(tied)?.verifies) }))
           )
-          chosen = { value: newSecret(), slot: targetSlot(already) }
+          chosen = choose(targetSlot(already))
           decided.set(shared, chosen)
           for (const { remote: where, name } of already) {
             // This one is written below, as what was missing.
             if (where === remote && name === variable) continue
             repaired.add(key(where, name))
-            plan.writes.push(...intoSlot(where, name, chosen.slot, chosen.value))
+            plan.writes.push(...into(where, name, chosen))
             plan.notes.push({ remote: where, variable: name, source: `moved to a new value, to match ${variable}` })
           }
         }
         if (repaired.has(key(remote, variable))) continue
-        plan.writes.push(...intoSlot(remote, variable, chosen.slot, chosen.value))
+        plan.writes.push(...into(remote, variable, chosen))
         plan.notes.push({ remote, variable, source: group.length > 1 ? 'generated, alike wherever it is shared' : 'generated' })
         continue
       }
@@ -418,9 +477,9 @@ export interface Rotation {
   /** The secret, by its name. */
   variable: string
   writes: Write[]
-  /** A value set by hand before rotating began, now a rotation old. */
+  /** A value set by hand before rotating began, now a rotation old; or one in a slot that nothing ever used. */
   removes: string[]
-  /** Shared with nothing else, so its order does not matter. */
+  /** Shared with nothing else, or accepted wherever it is shared, so its order does not matter. */
   alone: boolean
 }
 
@@ -474,9 +533,9 @@ export interface CatchUp {
  * secret is checked before where it is sent.
  *
  * A slot is chosen from a project's settings, which are only what production
- * runs once it is made again. Until then a new value could go over the one a
- * live deployment still sends, so these are redeployed before anything is
- * rotated.
+ * runs once it is made again. Until then it may not have the value handed out
+ * to it, and a new one could go over the one it still sends, so these are
+ * redeployed before anything is rotated.
  */
 export const planCatchUp = (
   remotes: Remote[],
@@ -534,10 +593,18 @@ export const applyCatchUp = async (
 
 /**
  * The order rotating goes in, a phase at a time, each redeployed before the
- * next: what checks a shared secret first — it takes the new value and still
- * accepts the old — then what sends it. Each rotation writes a new value into
- * the slot not in use and points at it; nothing is read. Every variable a
- * group ties together moves to the same slot, with the same value.
+ * next. Each rotation points at the value the one before handed out, and hands
+ * out the next; nothing is read. Every variable a group ties together moves to
+ * the same slot, with the same values.
+ *
+ * Every deployment made since the last rotation accepts that value already, so
+ * one redeploy does, in any order, and a deployment rolled back to can still
+ * read what the new one sealed. A secret with none waiting — set by hand, from
+ * when there were two slots, or whose last rotation stopped short — is given
+ * one there and then. Vercel moves all of production to a deployment at once,
+ * so that is no trouble within a project; between two, what checks a shared
+ * secret goes first — it takes the new value and still accepts the old — then
+ * what sends it.
  */
 export const planRotation = (remotes: Remote[], only: string[] = []): Rotation[][] => {
   const groups = tiesIn(remotes)
@@ -554,13 +621,15 @@ export const planRotation = (remotes: Remote[], only: string[] = []): Rotation[]
     ({ name }) => only.length === 0 || groupOf(name).some((tied) => only.includes(tied))
   )
 
-  // One new value, and one slot, for each group, chosen from all of it.
-  const chosen = new Map<string, { value: string; slot: Slot }>()
+  // One slot, and one set of values, for each group, chosen from all of it.
+  const chosen = new Map<string, Chosen & { waiting: boolean }>()
   for (const { remote, name } of found) {
     const key = shareKey(groups, remote, name)
     if (chosen.has(key)) continue
     const members = found.filter((each) => shareKey(groups, each.remote, each.name) === key)
-    chosen.set(key, { value: newSecret(), slot: targetSlot(members) })
+    const target = targetSlot(members)
+    // Alike in all of them, as it is only ever handed out to all at once.
+    chosen.set(key, { ...choose(target), waiting: isWaiting(members, target) })
   }
 
   for (const { remote, name } of found) {
@@ -571,15 +640,20 @@ export const planRotation = (remotes: Remote[], only: string[] = []): Rotation[]
 
   const phases: Rotation[][] = [[], []]
   for (const { remote, name, verifies } of found) {
-    const { value, slot } = chosen.get(shareKey(groups, remote, name))!
+    const { waiting, ...values } = chosen.get(shareKey(groups, remote, name))!
+    const { slot } = values
     // Set by hand before the slots, it was kept alongside them for one
-    // rotation; this is the next. Only once something points at a slot: one
-    // that stopped short of its pointer is no rotation, and the value by hand
-    // is still the one in use.
-    const removes = remote.existing.has(pointerVariable(name)) && remote.existing.has(name) ? [name] : []
-    const alone = groupOf(name).length === 1
+    // rotation; this is the next. Only once something points at a slot: until
+    // then the value by hand is the one in use, and what is in a slot this
+    // leaves alone is from a setup that stopped, and was never used.
+    const removes = (
+      remote.existing.has(pointerVariable(name))
+        ? [name]
+        : SLOTS.filter((other) => other !== slot && other !== nextSlot(slot)).map((other) => slotVariable(name, other))
+    ).filter((variable) => remote.existing.has(variable))
+    const alone = waiting || groupOf(name).length === 1
     // What checks a shared secret goes first; every other side of it after.
-    phases[alone || verifies ? 0 : 1].push({ remote, variable: name, writes: intoSlot(remote, name, slot, value), removes, alone })
+    phases[alone || verifies ? 0 : 1].push({ remote, variable: name, writes: into(remote, name, values, waiting), removes, alone })
   }
   // A secret nothing else shares can wait for its deployment's last step:
   // one redeploy then, rather than one for it and another after.
@@ -598,7 +672,7 @@ export const applyRotation = async (
 ): Promise<void> => {
   for (const phase of phases) {
     for (const { remote, variable, writes, removes } of phase) {
-      // The value before the pointer: the app never points at a slot not yet written.
+      // In order: the app never points at a slot not yet written, and which came last says where it has got to.
       for (const write of writes) {
         await setVariable(write.remote.target, write.variable, environment, write.value, {
           sensitive: write.sensitive,
@@ -623,6 +697,45 @@ export const applyRotation = async (
       onProgress?.(`${remote.target.project}  ${url || 'redeployed'}`)
     }
   }
+}
+
+/**
+ * The variable whose value has a running app do one thing, once, for whoever
+ * could set it: replace its keys after a leak, say. Each app declares it, and
+ * takes it as a bearer token.
+ */
+export const OPERATOR_VARIABLE = 'FG_OPERATOR_TOKEN'
+
+/** The projects running an app that takes an operator's token. */
+export const planOperatorToken = (remotes: Remote[]): Remote[] => {
+  const taking = remotes.filter((remote) => remote.deployment.apps.some((app) => app.env[OPERATOR_VARIABLE]))
+  for (const remote of taking) assertOwnRecord(remote, OPERATOR_VARIABLE)
+  return taking
+}
+
+/**
+ * Set a new operator's token, alike in each project, as a variable nobody can
+ * read back: only the deployments made with it, and whoever is handed what
+ * this returns. Made afresh rather than changed where the one before was
+ * readable, and looked at once set: rather none than one anybody with the
+ * project's settings could use.
+ */
+export const applyOperatorToken = async (taking: Remote[], environment: string): Promise<string> => {
+  const token = newSecret()
+  for (const { target, existing: before } of taking) {
+    let existing = before.get(OPERATOR_VARIABLE)
+    if (existing && existing.type !== 'sensitive') {
+      await removeVariable(target, existing)
+      existing = undefined
+    }
+    await setVariable(target, OPERATOR_VARIABLE, environment, token, { sensitive: true, existing })
+    const set = (await listVariables(target, environment)).get(OPERATOR_VARIABLE)
+    if (set?.type !== 'sensitive') {
+      if (set) await removeVariable(target, set)
+      throw new Error(`Vercel did not keep ${OPERATOR_VARIABLE} in ${target.project} as a sensitive variable, so it was removed.`)
+    }
+  }
+  return token
 }
 
 /** The variable that has a preview build migrate its database. */
