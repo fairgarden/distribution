@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { findPolicy, setupTurbo, turboTasks, usePolicy } from '../dist/policy.js'
+import { findPolicy, inputsDigest, setupTurbo, turboTasks, usePolicy } from '../dist/policy.js'
 
 const write = (root, files) => {
   for (const [name, content] of Object.entries(files)) {
@@ -100,6 +100,29 @@ test('a service takes a copy to run, built when there is none or it is out of da
   rmSync(path.join(root, 'policies/acme/id.rego'))
   usePolicy(project)
   assert.notEqual(used(), 'built by turbo')
+})
+
+test("what it is built from is the layers' own files: never installed packages, and each folder once", () => {
+  const root = distribution()
+  const policy = findPolicy(root)
+  const before = inputsDigest(policy)
+
+  // The policy's installed packages hold rules of their own, and link to a docs
+  // site whose design system links back to it: a loop a walk would never leave.
+  write(root, {
+    'policies/node_modules/@acme/stray/stray.rego': 'package stray',
+    'packages/design/docs/page.mdx': '',
+  })
+  symlinkSync(path.join(root, 'packages/design'), path.join(root, 'packages/design/docs/design'))
+  symlinkSync(path.join(root, 'packages/design/docs'), path.join(root, 'policies/node_modules/@acme/docs'))
+  // A layer's folder linked back into itself.
+  symlinkSync(path.join(root, 'policies/acme'), path.join(root, 'policies/acme/again'))
+  assert.equal(inputsDigest(policy), before)
+
+  // A folder of rules linked in from elsewhere is still part of it.
+  write(root, { 'shared/shared.rego': 'package fairgarden.shared' })
+  symlinkSync(path.join(root, 'shared'), path.join(root, 'policies/shared'))
+  assert.notEqual(inputsDigest(policy), before)
 })
 
 test('a service that leaves a distribution runs no copy from before', () => {
