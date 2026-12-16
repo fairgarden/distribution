@@ -2,6 +2,8 @@
 
 ## 0.1.0-alpha.10
 
+- `fg-dist policy build` and `policy use` no longer read a layer's installed packages to tell whether the bundle is out of date, and read each folder once, however many links lead to it. A docs site linked to the design system it documents led round a loop until it ran out of memory ([#24](https://github.com/fairgarden/distribution/pull/24))
+
 ## 0.1.0-alpha.9
 
 - `withBrand` builds the site's name and logos into an app, from the distribution's `brand/`, and `builtBrand` reads them: in the first HTML, with no app asking another. For a deployment of one site ([#22](https://github.com/fairgarden/distribution/pull/22))

@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { packageDir } from './packages.ts'
@@ -132,6 +132,38 @@ const run = (policy: DistributionPolicy, from: string, args: string[]) => {
   return result.status ?? 1
 }
 
+/** What a layer's walk never enters: installed packages and built output, which hold no rules of its own. */
+const SKIPPED = new Set(['node_modules', 'dist'])
+
+/**
+ * Every file under `dir`, relative to it. It never enters `node_modules` or
+ * `dist`, and it lists each real folder once, however many links lead to
+ * it: a policy beside a workspace's packages has links to them, and one of
+ * those that links back (a docs site and the design system it documents)
+ * would otherwise be walked until memory ran out.
+ */
+const filesUnder = (dir: string): string[] => {
+  const files: string[] = []
+  const seen = new Set<string>()
+  const walk = (relative: string): void => {
+    const here = path.join(dir, relative)
+    const real = realpathSync(here)
+    if (seen.has(real)) return
+    seen.add(real)
+    for (const entry of readdirSync(here, { withFileTypes: true })) {
+      if (SKIPPED.has(entry.name)) continue
+      const child = path.join(relative, entry.name)
+      const folder =
+        entry.isDirectory() ||
+        (entry.isSymbolicLink() && statSync(path.join(here, entry.name), { throwIfNoEntry: false })?.isDirectory())
+      if (folder) walk(child)
+      else files.push(child)
+    }
+  }
+  walk('')
+  return files
+}
+
 /**
  * What the bundle is built from, as a digest: every rule, setting and
  * manifest in every layer, and the version it is named after. A bundle built
@@ -140,8 +172,7 @@ const run = (policy: DistributionPolicy, from: string, args: string[]) => {
 export const inputsDigest = (policy: DistributionPolicy): string => {
   const hash = createHash('sha256').update(`${policy.version ?? ''}\0`)
   for (const dir of [...policy.bases, ...policy.parents, policy.dir]) {
-    const files = readdirSync(dir, { recursive: true, encoding: 'utf8' })
-      .filter((file) => !file.split(path.sep).some((part) => part === 'node_modules' || part === 'dist'))
+    const files = filesUnder(dir)
       .filter((file) => /(\.rego|data\.json|\.manifest)$/.test(file))
       .sort()
     for (const file of files) {
