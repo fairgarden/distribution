@@ -2,6 +2,8 @@
 
 ## 0.1.0-alpha.11
 
+- `fg-dist policy lint` checks the organization's rules on top of the modules', with fg-policy's lint. `policy setup` and the scaffold write a starting `.regal/config.yaml` and `.markdownlint.jsonc` where there are none, and copy the Regal rules each module ships into `.regal/rules/<module>/`; a copy whose module no longer ships it is removed ([#26](https://github.com/fairgarden/distribution/pull/26))
+
 ## 0.1.0-alpha.10
 
 - `fg-dist policy build` and `policy use` no longer read a layer's installed packages to tell whether the bundle is out of date, and read each folder once, however many links lead to it. A docs site linked to the design system it documents led round a loop until it ran out of memory ([#24](https://github.com/fairgarden/distribution/pull/24))

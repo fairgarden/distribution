@@ -229,6 +229,9 @@ test("a distribution has a place for the organization's policy, built once by tu
     const policies = readJson(root, 'policies/package.json')
     assert.equal(policies.name, '@acme/core-policies')
     assert.equal(policies.scripts.build, 'fg-dist policy build')
+    assert.equal(policies.scripts.lint, 'fg-dist policy lint')
+    // Regal reads the repository's own configuration, in an editor and in lint alike.
+    assert.match(readFileSync(path.join(root, '.regal/config.yaml'), 'utf8'), /directory-package-mismatch:\n(?:\s+#.*\n)+\s+level: ignore/)
     assert.ok(policies.devDependencies['@fairgarden/policy'])
   }
   const root = await scaffold(distributionRepo('@acme/core'))

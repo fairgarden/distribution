@@ -69,7 +69,7 @@ import {
   notesFor,
   pullRequestFromActions,
 } from './changelog.ts'
-import { buildPolicy, findPolicy, POLICIES, setupTurbo, testPolicy, usePolicy } from './policy.ts'
+import { buildPolicy, findPolicy, lintPolicy, MARKDOWNLINT_CONFIG, POLICIES, REGAL_CONFIG, setupMarkdownlint, setupRegal, setupRegalRules, setupTurbo, testPolicy, usePolicy } from './policy.ts'
 import { stampModules } from './manifest.ts'
 import {
   containsAll,
@@ -129,8 +129,12 @@ Commands:
   changelog hold       Hold open pull requests until the next version starts (CI, after a release)
   policy build         Build the organization's policy: policies/, on every module's own
   policy test          Test each module's rules, then the organization's on top of them
+  policy lint          Check the organization's rules compile on the modules' and pass Regal,
+                       as the repository's .regal/config.yaml sets it
   policy use           Put the built policy beside this service, for it to run
-  policy setup         Have turbo build the policy once, before each service that uses it
+  policy setup         Have turbo build the policy once, before each service that uses it,
+                       give Regal a configuration if the repository has none, and copy
+                       the Regal rules each module ships into .regal/rules/<module>/
 
 Options:
   --cwd <dir>          Repository directory (default: the working directory)
@@ -1063,18 +1067,26 @@ const main = async (): Promise<number> => {
     }
     if (action === 'build') return buildPolicy(policy, args.cwd, args.out)
     if (action === 'test') return testPolicy(policy, args.cwd)
+    if (action === 'lint') return lintPolicy(policy, args.cwd)
     if (action === 'setup') {
       const differ = setupTurbo(policy, { check: args.check })
-      if (differ.length === 0) {
-        process.stdout.write('turbo.json builds the policy once, before each service that uses it.\n')
-        return 0
+      const regal = setupRegal(policy, { check: args.check })
+      if (differ.length === 0) process.stdout.write('turbo.json builds the policy once, before each service that uses it.\n')
+      else {
+        process.stdout.write(
+          `${args.check ? 'turbo.json is missing' : 'Wrote'} ${differ.join(', ')}${args.check ? '; run pnpm dist policy setup.' : ' into turbo.json.'}\n`
+        )
       }
-      process.stdout.write(
-        `${args.check ? 'turbo.json is missing' : 'Wrote'} ${differ.join(', ')}${args.check ? '; run pnpm dist policy setup.' : ' into turbo.json.'}\n`
-      )
-      return args.check ? 1 : 0
+      if (regal) process.stdout.write(args.check ? `There is no ${REGAL_CONFIG}; run pnpm dist policy setup.\n` : `Wrote ${REGAL_CONFIG}, for Regal.\n`)
+      const markdownlint = setupMarkdownlint(policy, { check: args.check })
+      if (markdownlint) process.stdout.write(args.check ? `There is no ${MARKDOWNLINT_CONFIG}; run pnpm dist policy setup.\n` : `Wrote ${MARKDOWNLINT_CONFIG}, for markdownlint.\n`)
+      const rules = setupRegalRules(policy, { check: args.check })
+      if (rules.length > 0) {
+        process.stdout.write(`${args.check ? 'The modules’ Regal rules differ' : 'Wrote the modules’ Regal rules'}: ${rules.join(', ')}${args.check ? '; run pnpm dist policy setup.' : '.'}\n`)
+      }
+      return args.check && (differ.length > 0 || regal || markdownlint || rules.length > 0) ? 1 : 0
     }
-    process.stderr.write('Usage: fg-dist policy <build|test|use|setup>\n')
+    process.stderr.write('Usage: fg-dist policy <build|test|lint|use|setup>\n')
     return 1
   }
 
