@@ -1,5 +1,7 @@
 # Changelog
 
+## 0.1.0-alpha.12
+
 ## 0.1.0-alpha.11
 
 - `fg-dist policy lint` checks the organization's rules on top of the modules', with fg-policy's lint. `policy setup` and the scaffold write a starting `.regal/config.yaml` and `.markdownlint.jsonc` where there are none, and copy the Regal rules each module ships into `.regal/rules/<module>/`; a copy whose module no longer ships it is removed ([#26](https://github.com/fairgarden/distribution/pull/26))
