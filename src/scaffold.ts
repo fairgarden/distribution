@@ -3,6 +3,7 @@ import path from 'node:path'
 import { checkWorkflows, publishWorkflow, releaseScripts } from './workflows.ts'
 import { CHANGELOG, newChangelog } from './changelog.ts'
 import { firstRelease } from './calver.ts'
+import { MARKDOWNLINT_CONFIG, MARKDOWNLINT_CONFIG_TEXT, REGAL_CONFIG, REGAL_CONFIG_TEXT } from './policy.ts'
 
 /** Files to write, keyed by path relative to the target directory. */
 export type Files = Record<string, string>
@@ -481,7 +482,7 @@ const policiesFiles = (name: string, origin?: string): Files => ({
     license: 'MIT',
     private: true,
     type: 'module',
-    scripts: { build: 'fg-dist policy build', test: 'fg-dist policy test' },
+    scripts: { build: 'fg-dist policy build', test: 'fg-dist policy test', lint: 'fg-dist policy lint' },
     devDependencies: {
       '@fairgarden/distribution': VERSIONS.distribution,
       '@fairgarden/policy': VERSIONS.policy,
@@ -502,11 +503,16 @@ the next deployment runs, and anyone can read it on the id service's
 
 \`\`\`bash
 pnpm dist policy test     # each module's tests, then these on top
+pnpm dist policy lint     # these compile on top, and pass Regal
 pnpm dist policy build    # what the services will run
 \`\`\`
 
 \`.manifest\` says whose rules these are; its \`metadata\` is shown with them.
+Regal reads \`.regal/config.yaml\` at the repository's root, in an editor and
+in \`pnpm dist policy lint\` alike.
 `,
+  [REGAL_CONFIG]: REGAL_CONFIG_TEXT,
+  [MARKDOWNLINT_CONFIG]: MARKDOWNLINT_CONFIG_TEXT,
 })
 
 /**

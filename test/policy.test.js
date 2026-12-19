@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { findPolicy, inputsDigest, setupTurbo, turboTasks, usePolicy } from '../dist/policy.js'
+import { findPolicy, inputsDigest, MARKDOWNLINT_CONFIG_TEXT, REGAL_CONFIG_TEXT, setupMarkdownlint, setupRegal, setupRegalRules, setupTurbo, turboTasks, usePolicy } from '../dist/policy.js'
 
 const write = (root, files) => {
   for (const [name, content] of Object.entries(files)) {
@@ -62,6 +62,41 @@ test("it is built on every module's own rules, and on what it extends", () => {
   assert.deepEqual(policy.bases, [path.join(root, 'apps/id/policies'), path.join(root, 'apps/members/policies')])
   assert.deepEqual(policy.parents, [path.join(root, 'node_modules/@fair/core/policies')])
   assert.equal(policy.version, '26.10.01')
+})
+
+test('it is built on each organization it follows, and what those follow, the furthest first, each once', () => {
+  const root = distribution()
+  write(root, {
+    'package.json': { name: '@acme/core', version: '26.10.01', distribution: { follows: ['parents/trust', 'parents/state'] } },
+    // A land trust the garden follows, which follows the state's law in turn.
+    'parents/trust/package.json': { name: '@trust/org', distribution: { follows: ['parents/state'] } },
+    'parents/trust/policies/.manifest': { roots: ['handbook/trust'] },
+    'parents/trust/parents/state/policies/.manifest': { roots: ['handbook/state'] },
+  })
+  // The garden follows the same state directly too: it is still built on once.
+  symlinkSync(path.join(root, 'parents/trust/parents/state'), path.join(root, 'parents/state'))
+  const policy = findPolicy(root)
+  assert.deepEqual(policy.parents, [path.join(root, 'parents/trust/parents/state/policies'), path.join(root, 'parents/trust/policies')])
+  // What it follows is part of what the policy is built from.
+  const tasks = turboTasks(policy, { dependsOn: ['^build'] })
+  assert.ok(tasks['@acme/core-policies#build'].inputs.includes('$TURBO_ROOT$/parents/trust/policies/**'))
+
+  // A submodule not checked out says so.
+  write(root, { 'package.json': { name: '@acme/core', version: '26.10.01', distribution: { follows: ['parents/missing'] } } })
+  assert.throws(() => findPolicy(root), /follows parents\/missing, which has no policies\/\.manifest: is its submodule checked out\?/)
+})
+
+test('what it follows leading back to it never makes it its own parent', () => {
+  const root = distribution()
+  write(root, {
+    'package.json': { name: '@acme/core', version: '26.10.01', distribution: { follows: ['parents/trust'] } },
+    'parents/trust/package.json': { name: '@trust/org', distribution: { follows: ['parents/garden'] } },
+    'parents/trust/policies/.manifest': { roots: ['handbook/trust'] },
+  })
+  // The trust follows the garden back, as a submodule of its own.
+  mkdirSync(path.join(root, 'parents/trust/parents'), { recursive: true })
+  symlinkSync(root, path.join(root, 'parents/trust/parents/garden'))
+  assert.deepEqual(findPolicy(root).parents, [path.join(root, 'parents/trust/policies')])
 })
 
 test('a service takes a copy to run, built when there is none or it is out of date', () => {
@@ -147,6 +182,7 @@ test('turbo builds it once, before each service whose build uses it', () => {
   assert.deepEqual(Object.keys(tasks), [
     '@acme/core-policies#build',
     '@acme/core-policies#test',
+    '@acme/core-policies#lint',
     '@acme/id#build',
     '@acme/id#dev',
   ])
@@ -160,6 +196,8 @@ test('turbo builds it once, before each service whose build uses it', () => {
   assert.ok(build.inputs.includes('$TURBO_ROOT$/package.json'))
   assert.ok(build.inputs.includes('$TURBO_ROOT$/pnpm-lock.yaml'))
   assert.deepEqual(build.env, ['FG_POLICY_SIGNING_KEY'])
+  // Linted as the repository's Regal configuration says, so a change to it is a change to what lint finds.
+  assert.deepEqual(tasks['@acme/core-policies#lint'].inputs, [...build.inputs, '$TURBO_ROOT$/.regal/**', '$TURBO_ROOT$/.markdownlint*'])
   // A fresh checkout builds the policy before serving anything that runs it.
   assert.deepEqual(tasks['@acme/id#dev'], { persistent: true, cache: false, dependsOn: ['@acme/core-policies#build'] })
 
@@ -189,6 +227,7 @@ test('a service whose tasks are already tuned keeps them, and only gains the pol
   assert.deepEqual(setupTurbo(policy, { check: true }), [
     '@acme/core-policies#build',
     '@acme/core-policies#test',
+    '@acme/core-policies#lint',
     '@acme/id#build',
     '@acme/id#dev',
   ])
@@ -204,4 +243,62 @@ test('a service whose tasks are already tuned keeps them, and only gains the pol
     persistent: true,
     cache: false,
   })
+})
+
+test('Regal is given a configuration where the repository has none, and one it has is kept', () => {
+  const root = distribution()
+  const policy = findPolicy(root)
+  assert.equal(setupRegal(policy, { check: true }), true)
+  assert.equal(existsSync(path.join(root, '.regal/config.yaml')), false)
+  assert.equal(setupRegal(policy), true)
+  assert.equal(readFileSync(path.join(root, '.regal/config.yaml'), 'utf8'), REGAL_CONFIG_TEXT)
+  assert.equal(setupRegal(policy, { check: true }), false)
+
+  writeFileSync(path.join(root, '.regal/config.yaml'), 'rules: {}\n')
+  assert.equal(setupRegal(policy), false)
+  assert.equal(readFileSync(path.join(root, '.regal/config.yaml'), 'utf8'), 'rules: {}\n')
+})
+
+test('markdownlint is given a configuration where the repository has none, and one it has, under any name it reads, is kept', () => {
+  const root = distribution()
+  const policy = findPolicy(root)
+  assert.equal(setupMarkdownlint(policy, { check: true }), true)
+  assert.equal(existsSync(path.join(root, '.markdownlint.jsonc')), false)
+  assert.equal(setupMarkdownlint(policy), true)
+  assert.equal(readFileSync(path.join(root, '.markdownlint.jsonc'), 'utf8'), MARKDOWNLINT_CONFIG_TEXT)
+  assert.equal(setupMarkdownlint(policy, { check: true }), false)
+
+  rmSync(path.join(root, '.markdownlint.jsonc'))
+  writeFileSync(path.join(root, '.markdownlint-cli2.jsonc'), '{}\n')
+  assert.equal(setupMarkdownlint(policy), false)
+  assert.equal(existsSync(path.join(root, '.markdownlint.jsonc')), false)
+})
+
+test('the Regal rules each module ships are copied where Regal finds them, and kept as the module ships them', () => {
+  const root = distribution()
+  write(root, {
+    'apps/procedure/package.json': { name: '@acme/procedure' },
+    'apps/procedure/regal/rules/handbook.rego': 'package custom.regal.rules.naming["handbook"]\n',
+    '.regal/rules/ours.rego': 'package custom.regal.rules.style["ours"]\n',
+  })
+  const policy = findPolicy(root)
+  assert.deepEqual(setupRegalRules(policy, { check: true }), ['.regal/rules/procedure/handbook.rego', '.regal/rules/procedure/.copied-from'])
+  assert.equal(existsSync(path.join(root, '.regal/rules/procedure/handbook.rego')), false)
+  setupRegalRules(policy)
+  assert.equal(readFileSync(path.join(root, '.regal/rules/procedure/handbook.rego'), 'utf8'), 'package custom.regal.rules.naming["handbook"]\n')
+  assert.deepEqual(setupRegalRules(policy, { check: true }), [])
+
+  // A rule the module no longer ships goes; the repository's own stay.
+  writeFileSync(path.join(root, '.regal/rules/procedure/old.rego'), 'package custom.regal.rules.naming["old"]\n')
+  assert.deepEqual(setupRegalRules(policy), ['.regal/rules/procedure/old.rego'])
+  assert.equal(existsSync(path.join(root, '.regal/rules/procedure/old.rego')), false)
+  assert.equal(existsSync(path.join(root, '.regal/rules/ours.rego')), true)
+
+  // And all of a module's go once it ships none, or is gone; a folder of the repository's own stays.
+  write(root, { '.regal/rules/style/mine.rego': 'package custom.regal.rules.style["mine"]\n' })
+  rmSync(path.join(root, 'apps/procedure/regal'), { recursive: true })
+  assert.deepEqual(setupRegalRules(policy), ['.regal/rules/procedure/handbook.rego', '.regal/rules/procedure/.copied-from'])
+  assert.equal(existsSync(path.join(root, '.regal/rules/procedure')), false)
+  assert.equal(existsSync(path.join(root, '.regal/rules/style/mine.rego')), true)
+  assert.deepEqual(setupRegalRules(policy, { check: true }), [])
 })

@@ -1,11 +1,13 @@
 # policy
 
 The organization's policy: `policies/`, on every module's own `policies/`,
-and on the published policy of any distribution this one extends.
+on the published policy of any distribution this one extends, and on the
+policy of each repository it follows, named in `distribution.follows`.
 
 ```bash
 pnpm dist policy build [--out FILE]
 pnpm dist policy test
+pnpm dist policy lint
 pnpm dist policy use
 pnpm dist policy setup [--check]
 ```
@@ -29,6 +31,18 @@ the distribution's version and a digest of what is in it. `policies/`'s own
 Runs each module's tests on its own rules, then the organization's tests on
 everything together.
 
+## `lint`
+
+Checks the organization's rules compile on top of every module's, in opa's
+strict mode too, and holds them to Regal's rules as the repository's
+`.regal/config.yaml` sets them: the file Regal reads in an editor, so what the
+editor marks is what this fails on. Rules of the organization's own go in
+`.regal/rules/`, beside it. The Markdown in `policies/`, its documents' pages
+and comments, is held to markdownlint's rules as the repository's
+`.markdownlint.jsonc` sets them, which its editor extension reads too. Only
+`policies/` is judged; each module lints its own in its repository.
+`policies/`'s own `lint` script, so the root `lint` runs it.
+
 ## `use`
 
 Puts the built policy at `.policy/policies.tar.gz` in the service it is run
@@ -43,11 +57,13 @@ before, and says the service's built-in rules decide.
 
 Writes into `turbo.json` what builds the policy once for every service:
 
-- the policy's `build` and `test`, which read every module's `policies/` as
+- the policy's `build`, `test` and `lint`, which read every module's `policies/` as
   well as its own, and the distribution's `package.json`, whose version names
   each revision — and the lockfile, when it extends a distribution, whose
-  policy is installed. `FG_POLICY_SIGNING_KEY` reaches the build, and changing
+  policy is installed, and the `policies/` of each repository it follows. `FG_POLICY_SIGNING_KEY` reaches the build, and changing
   it builds again;
+- for `lint`, the repository's `.regal/` and `.markdownlint*` too, so a change
+  to either's configuration, or to Regal's rules, lints again;
 - for each package whose `build` runs `pnpm dist policy use`, a `build` that
   waits for the policy's, with `.policy/**` among its outputs so a cached
   build brings its copy back;
@@ -59,12 +75,43 @@ A package that already has its own `build` or `dev` in `turbo.json` keeps it
 and only gains the policy — the monolith's, which waits for its apps'
 libraries rather than their builds, is one. Any other gets the generic task.
 
-With `--check`, changes nothing and exits 1 when `turbo.json` is out of date —
-for CI, and after adding a module.
+It copies the Regal rules each module and package ships for the Rego it
+writes, in its `regal/rules/`, into `.regal/rules/<name>/`: procedure's on how
+an organization's documents and their ids are named, and fg-policy's that each
+decision has the title and description members read. That folder is the
+module's, kept as the module ships it, and says whose it is in
+`.copied-from`, so it goes once the module ships none. Anything else in
+`.regal/rules/` is the repository's.
+
+It also writes `.regal/config.yaml` when the repository has none: Regal's
+rules, but for `directory-package-mismatch`, since the organization's rules go
+into the packages its services ask wherever they are kept, and a policy is
+named for what it decides rather than for the heading it sits under; and
+leaving out of `unresolved-import` and `unresolved-reference` what only the
+build puts beside the organization's rules, which Regal in an editor never
+sees: `data.org.fairgarden`, each module's own policies and each standard's
+package; `data.handbook`, the documents, where procedure keeps them in its
+database; `data.regal`, which Regal's own rules read; and anything under
+`settings`, JSON that Regal does not read. It refuses, with
+`forbidden-function-call`, the functions that would make a decision turn on
+more than what it is asked: `http.send`, `net.lookup_ip_addr`, `opa.runtime`,
+`rand.intn` and `uuid.rfc4122`. A policy's long words keep to `line-length` in
+METADATA, where YAML wraps them as Markdown would. One the repository has is
+never changed.
+
+And `.markdownlint.jsonc` when the repository has no markdownlint
+configuration under any name it reads: every rule, but letting a policy's
+comments have the same headings under each policy (`MD024`'s
+`siblings_only`), and a heading run past 80 (`MD013`'s `headings`), since
+Markdown cannot break one. One the repository has is never changed.
+
+With `--check`, changes nothing and exits 1 when `turbo.json` is out of date,
+or there is no Regal or markdownlint configuration — for CI, and after adding
+a module.
 
 ## Exit codes
 
 | | |
 | --- | --- |
 | `0` | done; or `use` outside a distribution |
-| `1` | no policy here (`build`, `test`, `setup`), `turbo.json` out of date (`setup --check`), or the build or tests failed |
+| `1` | no policy here (`build`, `test`, `lint`, `setup`), `turbo.json` out of date or no Regal or markdownlint configuration (`setup --check`), or the build, tests or lint failed |

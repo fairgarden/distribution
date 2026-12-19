@@ -33,6 +33,23 @@ A distribution that extends another builds on the policy that one published —
 its `policies/`, from the installed package — and the organization's goes on
 top of both.
 
+## Following another organization
+
+An organization can follow another's rules: a garden its land trust's, and
+the land trust the law it is incorporated under. Each it follows is a
+repository with a `policies/` of its own, kept as a submodule, and named in
+the root `package.json`:
+
+```json
+{ "distribution": { "follows": ["parents/trust"] } }
+```
+
+What that repository follows, it names the same way, relative to itself, and
+everything is built on the furthest first, each once. What the land trust says
+binds the garden where it says it does; the garden adds rules of its own, and
+`pnpm dist policy test` shows it took nothing away. See `@fairgarden/policy`'s
+Layers.
+
 ## Versioned with the distribution
 
 Each build is named by the distribution's version and a digest of what is in
@@ -46,7 +63,7 @@ they run, so a decision can always be read beside the rules that made it.
 `policies/` is a workspace package, so turbo builds it once and caches it:
 
 ```json
-{ "name": "@acme/core-policies", "scripts": { "build": "fg-dist policy build", "test": "fg-dist policy test" } }
+{ "name": "@acme/core-policies", "scripts": { "build": "fg-dist policy build", "test": "fg-dist policy test", "lint": "fg-dist policy lint" } }
 ```
 
 Each service that runs it takes a copy during its build:
