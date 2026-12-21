@@ -1,0 +1,102 @@
+# upgrade
+
+Brings a fork of a distribution to that distribution's newest release.
+
+```bash
+pnpm dist upgrade [--to <release>] [--dry-run] [--no-push] [--direct]
+pnpm dist upgrade --merge
+```
+
+An organization that forks a distribution keeps its own policy, brand and apps
+there, on top of a release. `upgrade` merges the next one in, as a pull request:
+
+```
+fairgarden/core: v26.12.01-alpha.2 -> v26.12.01-alpha.3
+
+Merged on upgrade/v26.12.01-alpha.3. Pushed.
+
+https://github.com/acme/org/pull/12
+
+Once its checks pass: pnpm dist upgrade --merge
+```
+
+It takes releases, and never what upstream's main has done since the last one.
+On the newest already, it says so and does nothing. A fork on a stable release
+is not taken to a prerelease unless `--to` names it.
+
+This is for a fork of the whole distribution. A fork of one *module* is kept
+current by [`bump`](/commands/bump#forks).
+
+## When something conflicts
+
+The newest release is merged at once. Where that conflicts and there are others
+in between, it is undone and each release is merged in turn instead, oldest
+first: what is left to settle is then about one release's changes, with those
+before it in already.
+
+```
+Merged v26.11.01, on upgrade/v26.12.01.
+
+v26.11.02 conflicts in:
+  package.json
+  pnpm-lock.yaml
+
+Settle them, the lockfile by running `pnpm install`. Then `git add` them, `git commit`, and run this again: it goes on from there.
+```
+
+Running it again merges the rest, pushes, and opens the pull request.
+`--dry-run` says beforehand whether the newest would conflict, and in which
+files.
+
+## Merging the pull request
+
+```bash
+pnpm dist upgrade --merge
+```
+
+An upgrade has to be merged with a merge commit: that is how git knows that the
+fork has the release. Squashed, the next upgrade meets every change of this one
+again, as a conflict. And most repositories allow squashes only, which is worth
+keeping, for admins as well as anybody else.
+
+So merge commits stay off, and `--merge` lets one through:
+
+1. It finds the upgrade's pull request, and makes sure that it is one: a branch
+   of this repository's own that has upstream's release, with every check passed.
+2. It allows merge commits, and lets whoever runs it past the rules on main, by
+   a pull request only.
+3. It merges that pull request, as it was when it was checked.
+4. It puts the settings back as they were, whether or not the merge went
+   through. Cut short, the next run puts them back first.
+
+It takes an admin of the repository, signed in with `gh`. Rules an organization
+sets for all its repositories are not changed.
+
+## Keeping one from being squashed
+
+The pull request is opened as a draft, which GitHub merges for nobody, admins
+included, until somebody marks it ready.
+
+To leave no way at all, make **Upgrade (do not squash)** a required status check
+on main. It is a job of the [verify workflow](/commands/workflows#what-it-writes)
+that fails on every upgrade, and is skipped, which counts as passed, on any
+other pull request. No check can tell how a pull request is about to be merged,
+so this one always says no, and `--merge` is the one that knows better.
+
+## Where it comes from
+
+The `upstream` remote, as `gh repo fork` and GitHub's instructions name it, or
+what GitHub says the repository is a fork of; `--url` for anywhere else.
+Upstream's tags are kept apart from the fork's own, which may go by the same
+names.
+
+## Options
+
+| Option | Meaning |
+| --- | --- |
+| `--to <release>` | go to this release instead of the newest |
+| `--dry-run` | say what it would merge, and what would conflict |
+| `--no-push` | merge on the branch here, and push nothing |
+| `--merge` | merge the pull request it opened, with a merge commit |
+| `--direct` | merge onto main here and push it, with no pull request: for a repository whose rules let you |
+| `--url <git-url>` | what this is a fork of |

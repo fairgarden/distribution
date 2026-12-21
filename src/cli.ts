@@ -58,6 +58,7 @@ import {
 import { describeViolations, inspectExtends } from './extends.ts'
 import { contribute, forkModule, integrate, unforkModule } from './forks.ts'
 import { inherit } from './inherit.ts'
+import { mergeUpgrade, nameOf, upgrade } from './upgrade.ts'
 import {
   bumpEntry,
   checkChangelog,
@@ -101,8 +102,8 @@ Commands:
   extract <path>       Turn a directory here into its own repository and submodule
   use-https [name...]  Rewrite submodule urls from ssh to https
   readme               Record versions in the readmes; run in a distribution or a module
-  workflows [name...]  Give every module a publishing workflow and a changelog check;
-                       --distribution, this one a publishing workflow too
+  workflows [name...]  Give every module a publishing workflow and a changelog check, and this
+                       distribution its checks; --distribution, a publishing workflow too
   overrides            Point the workspace at this distribution's own checkouts
   canary               Stamp a canary version into the manifest, for CI
   next-version         Start the next development cycle, choosing the version main works towards
@@ -121,6 +122,8 @@ Commands:
   inherit              Add the modules the distribution this extends ships, and this does not
   sync                 Report which modules have newer versions available
   bump [name...]       Move modules to their newest non-major version; a fork merges it
+  upgrade              In a fork of a distribution, merge that one's newest release, as a pull request;
+                       --merge merges that pull request, once its checks pass
   fork <name> <url>    Check a module out from your fork, keeping where it came from
   contribute <name>    Push the module's branch and open a pull request upstream
   unfork <name>        Go back to the upstream a fork came from, once it has the fork's work
@@ -144,7 +147,8 @@ Options:
   --id <name>          Prerelease identifier: alpha, beta, rc (next-version, prerelease)
   --stable             A distribution's next release leaves its prerelease stages (next-version)
   --next <how>         prerelease, alpha, beta, rc, patch, minor, major or stable (next-version)
-  --direct             Commit main's move on where this runs and push it, no pull request (next-version)
+  --direct             Commit on main where this runs and push it, no pull request (next-version, upgrade)
+  --merge              Merge the upgrade's pull request with a merge commit, which nothing else is let through (upgrade)
   --no-fetch           Use the refs already fetched (sync, bump)
   --dry-run            Report what would change without changing it
   --check              Verify instead of writing (readme, release, overrides)
@@ -152,7 +156,7 @@ Options:
   --name <name>        Package name for "init", mount name for add-module
   --at <dir>           Where add-module puts the submodule (default: apps/<name>)
   --no-git             Skip "git init" when scaffolding
-  --url <git-url>      Remote the scaffolded repository will live at (init)
+  --url <git-url>      Remote the scaffolded repository will live at (init); what this is a fork of (upgrade)
   --extends <name>     Distribution the scaffolded one extends (init distribution)
   --copyright <holder> Who holds the copyright on its MIT license (init; default: git user.name)
   --separate           Scaffold a distribution whose apps deploy separately
@@ -161,8 +165,9 @@ Options:
   --no-tag             Do not tag the extracted module with its declared version
   --force              Overwrite workflows that are already there (workflows)
   --distribution       Publish the distribution itself, for others to extend (workflows)
-  --no-push            Push nothing and open no pull request (next-version, fork, contribute, bump)
-  --to <ref>           Upstream tag, branch or commit to go back to (unfork); roll back all after it (migrate)
+  --no-push            Push nothing and open no pull request (next-version, fork, contribute, bump, upgrade)
+  --to <ref>           Upstream tag, branch or commit to go back to (unfork); the release to go to, in place of
+                       the newest (upgrade); roll back all after it (migrate)
   --base <branch>      Branch the pull request goes into (contribute); what it merges into (changelog check)
   --pr <number>        The pull request to check, outside GitHub Actions (changelog check)
   --repo <owner/name>  The repository its link names, outside GitHub Actions (changelog check)
@@ -205,6 +210,7 @@ interface Args {
   pr: number | undefined
   repo: string | undefined
   direct: boolean
+  merge: boolean
   copyright: string | undefined
   build: boolean
   status: boolean
@@ -245,6 +251,7 @@ const parseArgs = (argv: string[]): Args => {
     pr: undefined,
     repo: undefined,
     direct: false,
+    merge: false,
     copyright: undefined,
     build: false,
     status: false,
@@ -322,6 +329,8 @@ const parseArgs = (argv: string[]): Args => {
       args.copyright = value()
     } else if (arg === '--direct') {
       args.direct = true
+    } else if (arg === '--merge') {
+      args.merge = true
     } else if (arg === '--next') {
       // How main moves on after a release, as the publish workflow is told:
       // carry on the prerelease, change its stage, or bump.
@@ -1752,6 +1761,54 @@ const main = async (): Promise<number> => {
     return 0
   }
 
+
+  if (args.command === 'upgrade') {
+    const root = repositoryRoot(args.cwd)
+    if (!root) throw new Error(`${args.cwd} is not inside a git repository.`)
+    if (args.merge) {
+      const { repository, number, tag, base, repaired } = mergeUpgrade(root, { url: args.url })
+      process.stdout.write(
+        (repaired ? 'An earlier run was cut short: the settings it had changed are as they were.\n' : '') +
+          `Merged #${number} into ${base} of ${repository}, with a merge commit: it is on ${tag}.\n` +
+          'What the repository allows is as it was before.\n'
+      )
+      return 0
+    }
+    const result = upgrade(root, { url: args.url, to: args.to, direct: args.direct, push: args.push, dryRun: args.dryRun })
+    const { from, releases, merged, conflict, branch, base } = result
+    const name = nameOf(result.upstream)
+    const say = (text: string) => process.stdout.write(`${text}\n`)
+    if (releases.length === 0) {
+      say(`${from ?? 'This'} is ${args.to ? 'at that release, or past it' : `the newest release of ${name}`}: nothing to do.`)
+      return 0
+    }
+    say(`${name}: ${from ?? 'no release'} -> ${releases.join(', ')}`)
+    if (args.dryRun) {
+      say(conflict ? `\n${conflict.tag} would conflict in:\n${conflict.files.map((file) => `  ${file}`).join('\n')}` : '\nIt would merge cleanly.')
+      if (conflict && releases.length > 1) say('\nEach release would then be merged in turn, up to the first that conflicts.')
+      say('\nNothing written. Drop --dry-run to do it.')
+      return 0
+    }
+    if (conflict) {
+      if (merged.length > 0) say(`\nMerged ${merged.join(', ')}, on ${branch}.`)
+      const lockfile = conflict.files.includes('pnpm-lock.yaml')
+      const readme = conflict.files.includes('Readme.md')
+      say(
+        `\n${conflict.tag} conflicts in:\n${conflict.files.map((file) => `  ${file}`).join('\n')}\n\n` +
+          'Settle them' +
+          (lockfile ? ', the lockfile by running `pnpm install`' : '') +
+          (readme ? `${lockfile ? ',' : ''} and the readme's tables with \`pnpm dist readme\`` : '') +
+          `. Then \`git add\` them, \`git commit\`, and run this again: it goes on from there.\n` +
+          'Or `git merge --abort`, to leave it at what is merged.'
+      )
+      return 1
+    }
+    say(`\nMerged${merged.length > 1 ? ' each in turn' : ''} on ${branch}.${result.pushed ? ' Pushed.' : ' Left local.'}`)
+    if (args.direct || !result.pushed) return 0
+    say(result.pullRequest ? `\n${result.pullRequest}` : `\nOpen a pull request for ${branch}, into ${base}.`)
+    say('\nOnce its checks pass: pnpm dist upgrade --merge')
+    return 0
+  }
 
   process.stderr.write(`Unknown command: ${args.command}\n\n${USAGE}`)
   return 1

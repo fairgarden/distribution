@@ -278,6 +278,8 @@ test('every command is `pnpm dist <command>`, and a distribution has what its ch
   // What its changelog and verify workflows run, and what its readme says to.
   for (const name of ['changelog', 'next-version']) assert.ok(scripts[name], name)
   assert.match(readFileSync(path.join(root, '.github/workflows/verify.yml'), 'utf8'), /pnpm run dist verify/)
+  // Its policy is linted and tested from the start, there and in any fork of it.
+  assert.match(readFileSync(path.join(root, '.github/workflows/policies.yml'), 'utf8'), /pnpm run dist policy lint[^]*pnpm run dist policy test/)
   assert.doesNotMatch(readFileSync(path.join(root, 'Readme.md'), 'utf8'), /date-based/)
 })
 

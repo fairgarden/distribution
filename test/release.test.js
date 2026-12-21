@@ -14,6 +14,7 @@ import {
 } from '../dist/release.js'
 import {
   publishWorkflow,
+  distributionWorkflow,
   checkWorkflows,
   writeWorkflows,
   updateManifest,
@@ -238,6 +239,38 @@ test('every workflow installs from the lockfile the repository commits', () => {
     // No fallback that resolves afresh when the lockfile is missing.
     assert.equal(/--no-frozen-lockfile/.test(body), false, name)
   }
+})
+
+/** Each job of a workflow, with its condition, which has to be a bare expression: one in `${{ }}` with anything after it is always true. */
+const conditionsIn = (body) =>
+  Object.fromEntries(
+    [...body.slice(body.indexOf('\njobs:')).matchAll(/^ {2}([a-z-]+):\n((?: {4}.*\n|\n)*)/gm)].map(([, job, text]) => {
+      const condition = /^ {4}if: (>\n(?: {6}.*\n)+|.*\n)/m.exec(text)?.[1].replace(/^>/, '').replace(/\s+/g, ' ').trim()
+      return [job, condition]
+    })
+  )
+const FORK = 'github.event.repository.fork != true'
+
+test('a fork publishes nothing, and runs only the checks on what is its own', () => {
+  const module = publishWorkflow('@acme/widget')['.github/workflows/publish.yml']
+  const distribution = distributionWorkflow('@acme/core')
+  for (const body of [module, distribution['.github/workflows/publish.yml']]) {
+    for (const [job, condition] of Object.entries(conditionsIn(body))) {
+      assert.ok(condition.startsWith(`${FORK} && `), job)
+      assert.doesNotMatch(condition, /\$\{\{/)
+      // Either of what starts it, and never in a fork: "a && b || c" would run in one.
+      const rest = condition.slice(`${FORK} && `.length)
+      assert.ok(!rest.includes('||') || /^\(.*\)$/.test(rest), rest)
+    }
+    assert.deepEqual(Object.keys(conditionsIn(body)), ['canary', 'release'])
+  }
+  assert.deepEqual(conditionsIn(distribution['.github/workflows/changelog.yml']), { changelog: FORK })
+  assert.deepEqual(conditionsIn(distribution['.github/workflows/verify.yml']), { verify: undefined, upgrade: "startsWith(github.head_ref, 'upgrade/')" })
+  assert.deepEqual(conditionsIn(distribution['.github/workflows/policies.yml']), { policies: undefined })
+  // A module's own checks are for pull requests into it, and it has no policy of the organization's.
+  const checks = checkWorkflows({ submodules: false })
+  assert.deepEqual(Object.keys(checks).sort(), ['.github/workflows/changelog.yml', '.github/workflows/verify.yml'])
+  assert.deepEqual(conditionsIn(checks['.github/workflows/changelog.yml']), { changelog: undefined })
 })
 
 test('the tool cannot depend on itself being published to release itself', () => {

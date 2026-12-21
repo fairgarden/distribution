@@ -4,6 +4,8 @@ A distribution can fix a module it ships without waiting for upstream: fork
 the module, ship the fix, offer it upstream, and go back to upstream once it
 has the fix — or keep the fork.
 
+For a fork of a whole distribution, see [`upgrade`](/commands/upgrade).
+
 ```bash
 pnpm dist fork id https://github.com/acme/id.git   # check it out from your fork
 cd apps/id && git switch -c fix-login            # make the change on a branch

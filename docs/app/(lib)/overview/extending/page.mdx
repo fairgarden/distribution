@@ -90,6 +90,12 @@ upstream does. The floor compares versions, so a fork keeps up with a parent
 that moves ahead by taking upstream's releases: `bump` merges them in. See
 [Forking a module](/overview/forking).
 
+## Forking a distribution instead
+
+An organization that only adds its own policy, brand or documents can fork the
+repository, and ship what it ships. It then takes each release whole, by merging
+it: [`pnpm dist upgrade`](/commands/upgrade).
+
 ## What it is for
 
 **A stricter license on top of a permissive base.** The proprietary

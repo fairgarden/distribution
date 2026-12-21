@@ -185,7 +185,7 @@ test('workflows gives modules a changelog check and a changelog, and the distrib
   assert.equal(JSON.parse(readFileSync(path.join(widget, 'package.json'), 'utf8')).scripts.dist, 'fg-dist')
 
   const own = await writeDistributionChecks(root)
-  assert.deepEqual(own.files, ['.github/workflows/changelog.yml', '.github/workflows/verify.yml', 'CHANGELOG.md', 'package.json'])
+  assert.deepEqual(own.files, ['.github/workflows/changelog.yml', '.github/workflows/policies.yml', '.github/workflows/verify.yml', 'CHANGELOG.md', 'package.json'])
   assert.match(readFileSync(path.join(root, '.github/workflows/changelog.yml'), 'utf8'), /submodules: true/)
   // Its readme says whether each pin is a release, which takes the modules' tags.
   assert.match(readFileSync(path.join(root, '.github/workflows/verify.yml'), 'utf8'), /fetch-depth: 0[^\n]*\n\s+submodules: true/)
