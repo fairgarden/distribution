@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import semver from 'semver'
 
@@ -33,19 +33,38 @@ export const isDistribution = (root: string): boolean =>
   (git(root, ['config', '--file', '.gitmodules', '--get-regexp', 'path']) ?? '') !== ''
 
 /**
+ * The organizations this one follows, each a repository checked out as a
+ * submodule, as `distribution.follows` names them. Their policy is what this
+ * one's is built on, and nothing else of theirs is shipped, bumped or listed
+ * here: they are not modules.
+ */
+const followed = (root: string): Set<string> => {
+  try {
+    const { distribution } = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')) as { distribution?: { follows?: unknown } }
+    const follows = Array.isArray(distribution?.follows) ? distribution.follows : []
+    return new Set(follows.filter((each): each is string => typeof each === 'string').map((each) => path.normalize(each).replace(/\/$/, '')))
+  } catch {
+    return new Set()
+  }
+}
+
+/** Where `.gitmodules` puts each module, by the name it goes by there: every submodule but what this follows. */
+const modulePaths = (root: string): [name: string, relativePath: string][] => {
+  const follows = followed(root)
+  return lines(git(root, ['config', '--file', '.gitmodules', '--get-regexp', 'path'])).flatMap((line): [string, string][] => {
+    const [key, relativePath] = line.split(' ')
+    return relativePath && !follows.has(path.normalize(relativePath)) ? [[key.slice('submodule.'.length, -'.path'.length), relativePath]] : []
+  })
+}
+
+/**
  * Submodules that are missing their checkout.
  *
  * Anything that reads a module's own package.json needs to say so rather than
  * quietly leave it out.
  */
-export const uninitialised = (root: string): string[] => {
-  const config = git(root, ['config', '--file', '.gitmodules', '--get-regexp', 'path'])
-
-  return lines(config)
-    .map((line) => line.split(' ')[1])
-    .filter((relativePath): relativePath is string => Boolean(relativePath))
-    .filter((relativePath) => !existsSync(path.join(root, relativePath, '.git')))
-}
+export const uninitialised = (root: string): string[] =>
+  modulePaths(root).flatMap(([, relativePath]) => (existsSync(path.join(root, relativePath, '.git')) ? [] : [relativePath]))
 
 /** The repository holding the submodules, which is not the monolith directory. */
 export const repositoryRoot = (from: string): string | undefined =>
@@ -123,20 +142,16 @@ export const containsAll = (cwd: string, base: string, head: string): boolean =>
 }
 
 /**
- * Submodules as `.gitmodules` records them, with the commit each is pinned to.
+ * The modules, each a submodule as `.gitmodules` records it, with the commit it
+ * is pinned to. What this follows is a submodule too, and none of them.
  *
  * Uninitialised submodules are left out — there is nothing to inspect until
  * they are checked out.
  */
 export const submodules = (root: string): Submodule[] => {
-  const config = git(root, ['config', '--file', '.gitmodules', '--get-regexp', 'path'])
   const found: Submodule[] = []
 
-  for (const line of lines(config)) {
-    const [key, relativePath] = line.split(' ')
-    if (!relativePath) continue
-
-    const name = key.slice('submodule.'.length, -'.path'.length)
+  for (const [name, relativePath] of modulePaths(root)) {
     const url =
       git(root, ['config', '--file', '.gitmodules', '--get', `submodule.${name}.url`]) ?? ''
     const full = path.join(root, relativePath)

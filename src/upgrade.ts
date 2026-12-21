@@ -21,11 +21,12 @@ import { UPGRADE_CHECK } from './workflows.ts'
  * between, each is merged in turn instead, oldest first: a conflict is then
  * about one release's changes, and those before it are in already.
  *
- * It goes in by a pull request, which `mergeUpgrade` merges. Most repositories
- * allow squashes only, and that is worth keeping: nobody, whoever they are,
- * should merge anything else in another way by accident, nor squash this. So
- * the pull request is a draft, which nobody can merge; and a merge commit is
- * let through for as long as it takes to merge this one, and no longer.
+ * It is a pull request, so that it is checked first, and `mergeUpgrade` puts it
+ * in: main moves forward to the very commit that was checked. GitHub's own
+ * button would squash it, or add a merge commit beside the one it has. Most
+ * repositories let nobody push to main, which is worth keeping, for admins as
+ * well: so whoever runs it is let through for as long as that push takes, and
+ * the pull request is a draft, which nobody can merge by accident.
  */
 
 interface Ran {
@@ -170,6 +171,10 @@ export interface Upgraded {
   conflict?: { tag: string; files: string[] }
   /** What it was merged on. */
   branch: string
+  /** It was made already, and is made again from where main is now. */
+  again?: true
+  /** It was made already, and is up to date with main: nothing was done. */
+  open?: true
   /** The branch it goes into. */
   base: string
   pushed: boolean
@@ -193,7 +198,7 @@ export const describeUpgrade = ({ upstream, from, releases }: Pick<Upgraded, 'up
     title: `Upgrade to ${releases.at(-1)} of ${name}`,
     body:
       `Takes ${releases.length === 1 ? 'this release' : 'these releases'} of ${name}${from ? `, from ${from}` : ''}:\n\n${list.join('\n')}\n\n` +
-      '**Merge this with `pnpm dist upgrade --merge`.** It has to be a merge commit: squashed, git no longer knows that this repository has the release, and the next upgrade conflicts with this one. It is a draft so that nobody does.\n',
+      '**Merge this with `pnpm dist upgrade --merge`,** which moves main forward to it. Squashed, git no longer knows that this repository has the release, and the next upgrade conflicts with this one. It is a draft so that nobody does.\n',
   }
 }
 
@@ -210,9 +215,9 @@ export const upgrade = (root: string, { url, to, direct = false, push = true, dr
   const origin = originOf(root)
   fetchFrom(root, [toHttps(origin), origin], [`+refs/heads/${base}:refs/remotes/origin/${base}`])
 
-  // One that stopped at a conflict goes on where it was.
+  // One that stopped at a conflict goes on where it was; one that is done, and main has moved on from, is made again.
   const on = ran(root, ['symbolic-ref', '--short', '-q', 'HEAD']).out
-  const resuming = !direct && on.startsWith('upgrade/')
+  const resuming = !direct && on.startsWith('upgrade/') && (has(root, `origin/${base}`, 'HEAD') || pendingReleases(root, 'HEAD', to).tags.length > 0)
   if (direct) {
     if (on !== base) throw new Error(`--direct merges onto ${base}, and this is on ${on || 'no branch'}. Switch to it first.`)
     if (!has(root, `origin/${base}`, 'HEAD')) throw new Error(`${base} is behind origin. Pull it first.`)
@@ -223,7 +228,7 @@ export const upgrade = (root: string, { url, to, direct = false, push = true, dr
   // What the whole upgrade brings, whichever of them an earlier run merged.
   const releases = pendingReleases(root, `origin/${base}`, to).tags
   const branch = direct ? base : resuming ? on : branchFor(releases.at(-1) ?? '')
-  const result: Upgraded = { upstream, from, releases, merged: [], branch, base, pushed: false }
+  let result: Upgraded = { upstream, from, releases, merged: [], branch, base, pushed: false }
   if (releases.length === 0) return { ...result, branch: base }
 
   if (dryRun) {
@@ -236,17 +241,34 @@ export const upgrade = (root: string, { url, to, direct = false, push = true, dr
     return { ...result, merged: tags, ...(last && found.length > 0 ? { conflict: { tag: last, files: found } } : {}) }
   }
 
-  if (!direct && !resuming) {
-    if (ran(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).ok) {
-      throw new Error(`There is a branch ${branch} already. Switch to it to go on with it, or delete it to start over.`)
-    }
-    run(root, ['switch', '--quiet', '--no-track', '-c', branch, `origin/${base}`])
+  // One that is open already: left as it is, or made again where main has moved on since.
+  ran(root, ['fetch', '--quiet', '--no-tags', toHttps(origin), `+refs/heads/${branch}:refs/remotes/origin/${branch}`], { GIT_TERMINAL_PROMPT: '0' })
+  const at = (ref: string) => (direct || resuming ? undefined : ran(root, ['rev-parse', '--verify', '--quiet', ref]).out || undefined)
+  const [here, there] = [at(`refs/heads/${branch}`), at(`refs/remotes/origin/${branch}`)]
+  // Here on it, with nothing left to merge and nothing to push.
+  if (resuming && tags.length === 0 && ran(root, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`]).out === run(root, ['rev-parse', 'HEAD'])) return { ...result, open: true }
+  if (here && there && !has(root, here, there) && !has(root, there, here)) {
+    throw new Error(`${branch} is one thing here and another on origin. Settle which it is first.`)
+  }
+  // Whichever has more of the two.
+  const old = here && there ? (has(root, there, here) ? here : there) : (here ?? there)
+  if (old && has(root, `origin/${base}`, old)) return { ...result, open: true }
+  if (old) result = { ...result, again: true }
+  const theirs = old ? run(root, ['rev-list', '--first-parent', '--no-merges', '--reverse', old, `^origin/${base}`, `^${RELEASES}/${releases.at(-1)}`]).split('\n').filter(Boolean) : []
+  if (!direct && !resuming) run(root, ['switch', '--quiet', '--no-track', '-C', branch, `origin/${base}`])
+  /** Where it cannot be made again by itself, it is as it was. */
+  const asItWas = (why: string): never => {
+    ran(root, ['merge', '--abort'])
+    ran(root, ['cherry-pick', '--abort'])
+    run(root, ['switch', '--quiet', '--no-track', '-C', branch, old!])
+    throw new Error(`${base} has moved on since ${branch} was made, and it could not be made again by itself: ${why} Merge origin/${base} into it, and push it.`)
   }
 
   const last = tags.at(-1)
   if (last) {
     let files = merge(root, last, upstream)
     if (files.length === 0) result.merged = [last]
+    else if (old) asItWas(`${last} conflicts in ${files.join(', ')}.`)
     else if (tags.length > 1) {
       run(root, ['merge', '--abort'])
       for (const tag of tags) {
@@ -256,12 +278,15 @@ export const upgrade = (root: string, { url, to, direct = false, push = true, dr
       }
     } else return { ...result, conflict: { tag: last, files } }
   }
+  // And what was done on it beside the merges, as putting right what a check found.
+  for (const commit of theirs) if (!ran(root, ['cherry-pick', commit]).ok) asItWas(`${run(root, ['log', '-1', '--format=“%s”', commit])} conflicts.`)
   // The modules that are checked out, at what is pinned now.
   ran(root, ['submodule', 'update', '--quiet'])
 
   if (!push) return result
   // As `origin` is set up, since that is how whoever runs this pushes.
-  run(root, ['push', '--quiet', ...(direct ? [] : ['-u']), 'origin', `HEAD:refs/heads/${branch}`])
+  const over = there ? [`--force-with-lease=refs/heads/${branch}:${there}`] : []
+  run(root, ['push', '--quiet', ...(direct ? [] : ['-u']), ...over, 'origin', `HEAD:refs/heads/${branch}`])
   result.pushed = true
   if (direct) return result
   const own = githubRepo(origin)
@@ -297,11 +322,9 @@ interface Ruleset {
   current_user_can_bypass?: string
 }
 
-/** What was changed for one merge, as it was before. */
+/** The rulesets somebody was let past for one push, as they were before. */
 interface Opened {
   repository: string
-  /** Merge commits were off. */
-  setting: boolean
   rulesets: Ruleset[]
 }
 
@@ -320,20 +343,27 @@ const ask = (cwd: string, args: string[], input?: unknown): string => {
 }
 const asked = <T>(cwd: string, args: string[]): T => JSON.parse(ask(cwd, args)) as T
 
-const setMergeCommits = (root: string, repository: string, allowed: boolean): void => {
-  ask(root, ['api', '-X', 'PATCH', `repos/${repository}`, '-F', `allow_merge_commit=${allowed}`, '--silent'])
-}
-
 /** What a ruleset asks, and of what: everything of it but who bypasses it. */
 const asksOf = ({ name, target, enforcement, conditions, rules }: Ruleset) => ({ name, target, enforcement, conditions, rules })
 
-/** Who bypasses a ruleset, and nothing else of it: read again afterwards, and put back whole if anything else moved. */
+const bypassesOf = ({ bypass_actors: actors = [] }: Pick<Ruleset, 'bypass_actors'>) => actors.map(({ actor_id: id, actor_type: type, bypass_mode: mode }) => `${type} ${id} ${mode}`)
+
+/**
+ * Who bypasses a ruleset, and nothing else of it: read again afterwards, since
+ * a change can take a moment to show, and put back whole if anything else moved.
+ */
 const setBypass = (root: string, repository: string, ruleset: Ruleset, actors: readonly Actor[]): void => {
   const at = `repos/${repository}/rulesets/${ruleset.id}`
   const put = (body: object) => ask(root, ['api', '-X', 'PUT', at, '--silent', '--input', '-'], body)
   put({ bypass_actors: actors })
-  const now = asked<Ruleset>(root, ['api', at])
-  if (JSON.stringify(asksOf(now)) === JSON.stringify(asksOf(ruleset)) && (now.bypass_actors ?? []).length === actors.length) return
+  let now: Ruleset
+  for (let tries = 1; ; tries += 1) {
+    now = asked<Ruleset>(root, ['api', at])
+    if (JSON.stringify(asksOf(now)) !== JSON.stringify(asksOf(ruleset))) break
+    if (JSON.stringify(bypassesOf(now)) === JSON.stringify(bypassesOf({ bypass_actors: [...actors] }))) return
+    if (tries === 6) break
+    wait(500 * tries)
+  }
   put({ ...asksOf(ruleset), bypass_actors: ruleset.bypass_actors ?? [] })
   throw new Error(`The ruleset “${ruleset.name}” did not change as it was asked to, and was put back.`)
 }
@@ -343,7 +373,7 @@ const openedFile = (root: string): string => path.resolve(root, run(root, ['rev-
 
 /** Every setting back as it was: each is tried, whatever becomes of the others. */
 const close = (root: string, opened: Opened): void => {
-  const { repository, setting, rulesets } = opened
+  const { repository, rulesets } = opened
   const failed: string[] = []
   const back = (what: string, how: () => void) => {
     for (let tries = 1; ; tries += 1) {
@@ -356,23 +386,22 @@ const close = (root: string, opened: Opened): void => {
     }
   }
   for (const ruleset of rulesets) back(`the bypass list of the ruleset “${ruleset.name}”: https://github.com/${repository}/settings/rules/${ruleset.id}`, () => setBypass(root, repository, ruleset, ruleset.bypass_actors ?? []))
-  if (setting) back(`merge commits, to be off again: https://github.com/${repository}/settings`, () => setMergeCommits(root, repository, false))
   if (failed.length > 0) throw new Error(`Could not put these settings of ${repository} back. Run this again, or change them there:\n${failed.map((each) => `  - ${each}`).join('\n')}`)
   rmSync(openedFile(root), { force: true })
 }
 
-/** What stands in the way of a merge commit into `base`, as it is now. */
+/** The rulesets on `base` that whoever runs this may not push past. */
 const inTheWay = (root: string, repository: string, base: string): Opened => {
-  const { allow_merge_commit: allowed, permissions } = asked<{ allow_merge_commit?: boolean; permissions?: { admin?: boolean } }>(root, ['api', `repos/${repository}`])
-  if (!permissions?.admin) throw new Error(`Only an admin of ${repository} can merge an upgrade: whoever gh is signed in as is not one.`)
-  const rules = asked<{ type: string; ruleset_id: number; ruleset_source_type?: string; ruleset_source?: string; parameters?: { allowed_merge_methods?: string[] } }[]>(root, ['api', `repos/${repository}/rules/branches/${base}`])
-  const against = rules.filter(({ type, parameters }) => type === 'required_linear_history' || (type === 'pull_request' && parameters?.allowed_merge_methods?.includes('merge') === false))
-  const theirs = against.find(({ ruleset_source_type: source }) => source !== undefined && source !== 'Repository')
-  if (theirs) throw new Error(`A ruleset of ${theirs.ruleset_source} forbids merge commits here, and it is not this repository's to change.`)
-  const rulesets = [...new Set(against.map(({ ruleset_id: id }) => id))]
+  const rules = asked<{ ruleset_id: number; ruleset_source_type?: string; ruleset_source?: string }[]>(root, ['api', `repos/${repository}/rules/branches/${base}`])
+  const theirs = rules.find(({ ruleset_source_type: source }) => source !== undefined && source !== 'Repository')
+  if (theirs) throw new Error(`A ruleset of ${theirs.ruleset_source} holds for ${base} here, and it is not this repository's to change.`)
+  const rulesets = [...new Set(rules.map(({ ruleset_id: id }) => id))]
     .map((id) => asked<Ruleset>(root, ['api', `repos/${repository}/rulesets/${id}`]))
-    .filter(({ current_user_can_bypass: can }) => can === undefined || can === 'never')
-  return { repository, setting: allowed === false, rulesets }
+    .filter(({ current_user_can_bypass: can }) => can !== 'always')
+  if (rulesets.length > 0 && !asked<{ permissions?: { admin?: boolean } }>(root, ['api', `repos/${repository}`]).permissions?.admin) {
+    throw new Error(`Only an admin of ${repository} can merge an upgrade: whoever gh is signed in as is not one.`)
+  }
+  return { repository, rulesets }
 }
 
 interface Check {
@@ -409,11 +438,11 @@ export interface Merged {
 }
 
 /**
- * Merge the upgrade's pull request, with a merge commit. Only an upgrade: a
- * branch this made, that has the release it is named for, with every check
- * passed on it as it is now. What the repository's settings have against a
- * merge commit is lifted for this one merge, and is as it was afterwards,
- * whether or not it went through.
+ * Merge the upgrade's pull request, by moving `base` forward to it: only an
+ * upgrade, a branch this made that has the release it is named for, with every
+ * check passed on it as it is now, and only from where `base` is. Whoever runs
+ * it is let past the rules on `base` for that one push, and no longer, whether
+ * or not it went through. GitHub sees the pull request as merged by itself.
  */
 export const mergeUpgrade = (root: string, { url }: Pick<UpgradeOptions, 'url'> = {}): Merged => {
   const origin = originOf(root)
@@ -424,12 +453,12 @@ export const mergeUpgrade = (root: string, { url }: Pick<UpgradeOptions, 'url'> 
   if (repaired) close(root, JSON.parse(readFileSync(file, 'utf8')) as Opened)
 
   const base = defaultBranchOf(root)
-  const fields = 'number,headRefName,headRefOid,isDraft,isCrossRepository,mergeable,statusCheckRollup'
-  type Found = { number: number; headRefName: string; headRefOid: string; isDraft: boolean; isCrossRepository: boolean; mergeable: string; statusCheckRollup: Check[] | null }
+  const fields = 'number,headRefName,headRefOid,isDraft,isCrossRepository,statusCheckRollup'
+  type Found = { number: number; headRefName: string; headRefOid: string; isDraft: boolean; isCrossRepository: boolean; statusCheckRollup: Check[] | null }
   const open = asked<Found[]>(root, ['pr', 'list', '--repo', repository, '--base', base, '--state', 'open', '--limit', '100', '--json', fields]).filter(({ headRefName: head, isCrossRepository: other }) => head.startsWith('upgrade/') && !other)
   if (open.length === 0) throw new Error(`There is no upgrade to merge into ${base} of ${repository}. \`pnpm dist upgrade\` opens one.`)
   if (open.length > 1) throw new Error(`There is more than one upgrade open. Close those that are not wanted:\n${open.map(({ number, headRefName: head }) => `  #${number}  ${head}`).join('\n')}`)
-  let [found] = open
+  const [found] = open
   const { number, headRefName: branch, headRefOid: head } = found
   const tag = branch.slice('upgrade/'.length)
 
@@ -444,12 +473,8 @@ export const mergeUpgrade = (root: string, { url }: Pick<UpgradeOptions, 'url'> 
   if (failed.length > 0) throw new Error(`These checks failed on #${number}. Nothing was merged:\n${failed.map((name) => `  ${name}`).join('\n')}`)
   if (pending.length > 0) throw new Error(`These checks are still running on #${number}. Nothing was merged:\n${pending.map((name) => `  ${name}`).join('\n')}`)
   if ((found.statusCheckRollup ?? []).length === 0 && run(root, ['ls-tree', '--name-only', head, '.github/workflows/']) !== '') throw new Error(`No check has started on #${number} yet. Nothing was merged.`)
-  // GitHub works it out when first asked.
-  for (let tries = 0; found.mergeable === 'UNKNOWN' && tries < 5; tries += 1) {
-    wait(2000)
-    found = { ...found, ...asked<Pick<Found, 'mergeable'>>(root, ['pr', 'view', String(number), '--repo', repository, '--json', 'mergeable']) }
-  }
-  if (found.mergeable === 'CONFLICTING') throw new Error(`#${number} conflicts with what ${base} has now. Merge origin/${base} into ${branch}, and push it.`)
+  fetchFrom(root, [toHttps(origin), origin], [`+refs/heads/${base}:refs/remotes/origin/${base}`])
+  if (!has(root, `origin/${base}`, head)) throw new Error(`${base} has moved on since #${number} was made. \`pnpm dist upgrade\` makes it again from there, and its checks run again. Nothing was merged.`)
 
   const opened = inTheWay(root, repository, base)
   // Whatever interrupts it, what was changed is put back first.
@@ -458,21 +483,19 @@ export const mergeUpgrade = (root: string, { url }: Pick<UpgradeOptions, 'url'> 
   process.on('SIGTERM', hold)
   try {
     writeFileSync(file, JSON.stringify(opened))
-    if (opened.setting) setMergeCommits(root, repository, true)
-    // Only whoever runs this, and only by a pull request: never a push.
-    const me: Actor = { actor_id: asked<{ id: number }>(root, ['api', 'user']).id, actor_type: 'User', bypass_mode: 'pull_request' }
-    for (const ruleset of opened.rulesets) setBypass(root, repository, ruleset, [...(ruleset.bypass_actors ?? []), me])
+    if (opened.rulesets.length > 0) {
+      const me: Actor = { actor_id: asked<{ id: number }>(root, ['api', 'user']).id, actor_type: 'User', bypass_mode: 'always' }
+      for (const ruleset of opened.rulesets) setBypass(root, repository, ruleset, [...(ruleset.bypass_actors ?? []), me])
+    }
     if (found.isDraft) ask(root, ['pr', 'ready', String(number), '--repo', repository])
     try {
       for (let tries = 1; ; tries += 1) {
-        try {
-          ask(root, ['pr', 'merge', String(number), '--repo', repository, '--merge', '--admin', '--match-head-commit', head])
-          break
-        } catch (cause) {
-          // The settings can take a moment to count. Anything else it says is so.
-          if (tries === 4 || !/not allowed|rule violation|not mergeable/i.test((cause as Error).message)) throw cause
-          wait(1500 * tries)
-        }
+        // The commit that was checked, and never by force: refused, had it moved since.
+        const { ok, out, err } = ran(root, ['push', '--quiet', 'origin', `${head}:refs/heads/${base}`])
+        if (ok) break
+        // Being let through can take a moment to count. Anything else it says is so.
+        if (tries === 4 || !/GH013|rule violation|protected branch|not allowed|declined/i.test(err || out)) throw new Error(`Could not move ${base} to #${number}:\n${err || out}`)
+        wait(1500 * tries)
       }
     } catch (cause) {
       if (found.isDraft) gh(root, ['pr', 'ready', String(number), '--repo', repository, '--undo'])
@@ -487,6 +510,6 @@ export const mergeUpgrade = (root: string, { url }: Pick<UpgradeOptions, 'url'> 
     }
   }
   fetchFrom(root, [toHttps(origin), origin], [`+refs/heads/${base}:refs/remotes/origin/${base}`])
-  if (!has(root, `${RELEASES}/${tag}`, `origin/${base}`)) throw new Error(`#${number} is merged, and ${base} does not have ${tag} in its history: it was not merged with a merge commit.`)
+  if (!has(root, head, `origin/${base}`)) throw new Error(`${base} is not at #${number}, though the push went through. Look at ${repository} before running this again.`)
   return { repository, number, tag, base, repaired }
 }
