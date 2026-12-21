@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -245,7 +245,7 @@ const opened = (t, change = () => {}) => {
   symlinkSync(fileURLToPath(new URL('./fake-gh.js', import.meta.url)), path.join(bin, 'gh'))
   const file = path.join(made.base, 'github.json')
   const github = () => JSON.parse(readFileSync(file, 'utf8'))
-  const settings = { allow_merge_commit: false, admin: true, ruleset: { id: 9, name: 'Main', target: 'branch', enforcement: 'active', conditions: { ref_name: { include: ['~DEFAULT_BRANCH'], exclude: [] } }, rules: RULES, bypass_actors: [], source_type: 'Repository' } }
+  const settings = { admin: true, ruleset: { id: 9, name: 'Main', target: 'branch', enforcement: 'active', conditions: { ref_name: { include: ['~DEFAULT_BRANCH'], exclude: [] } }, rules: RULES, bypass_actors: [], source_type: 'Repository' } }
   writeFileSync(file, JSON.stringify({ origin: made.origin, pulls: [], log: [], ...settings }))
 
   const before = { ...process.env }
@@ -257,6 +257,10 @@ const opened = (t, change = () => {}) => {
     }
   })
   git(made.fork, 'remote', 'set-url', 'origin', 'https://github.com/acme/org.git')
+  // It refuses a push to main, as the ruleset does, to anybody who is not let past.
+  const hook = path.join(made.origin, 'hooks/update')
+  symlinkSync(fileURLToPath(new URL('./fake-gh.js', import.meta.url)), hook)
+  chmodSync(hook, 0o755)
   const result = upgrade(made.fork)
   const state = github()
   state.pulls[0].statusCheckRollup = PASSED
@@ -264,11 +268,18 @@ const opened = (t, change = () => {}) => {
   writeFileSync(file, JSON.stringify(state))
   /** What the repository allows, as it was from the start. */
   const asBefore = () => {
-    const { allow_merge_commit, admin, ruleset } = github()
-    assert.deepEqual({ allow_merge_commit, ruleset, admin: true }, { allow_merge_commit: false, ruleset: settings.ruleset, admin: true }, `${admin}`)
+    assert.deepEqual(github().ruleset, settings.ruleset)
     assert.equal(existsSync(path.join(made.fork, '.git/fg-dist-upgrade.json')), false)
   }
   return { ...made, result, github, asBefore, untouched: () => { asBefore(); assert.deepEqual(github().log, []); assert.equal(git(made.origin, 'show', 'main:version'), '1') } }
+}
+
+/** What somebody else's pull request put on main meanwhile, as GitHub merges one: past the ruleset. */
+const others = (base, origin, files) => {
+  const other = path.join(base, 'other')
+  git(base, 'clone', '-q', origin, other)
+  commit(other, files, 'Somebody else')
+  git(origin, 'fetch', '-q', other, 'main:main')
 }
 
 test('the pull request is a draft, which nobody can squash', (t) => {
@@ -277,16 +288,59 @@ test('the pull request is a draft, which nobody can squash', (t) => {
   assert.equal(github().pulls[0].isDraft, true)
 })
 
-test('an upgrade is merged with a merge commit, let through for whoever runs it and that long', (t) => {
-  const { core, origin, fork, github, asBefore } = opened(t)
+test('an upgrade is merged by moving main forward to what was checked, and nothing is left let through', (t) => {
+  const { core, origin, fork, result, github, asBefore } = opened(t)
+  const head = git(origin, 'rev-parse', result.branch)
   const merged = mergeUpgrade(fork)
   assert.deepEqual([merged.number, merged.tag, merged.base, merged.repaired], [12, 'v26.09.01-alpha.1', 'main', false])
-  assert.equal(git(origin, 'show', 'main:version'), '2')
+  // Main is that commit: no merge commit of GitHub's beside its own.
+  assert.equal(git(origin, 'rev-parse', 'main'), head)
   git(origin, 'merge-base', '--is-ancestor', git(core, 'rev-parse', 'v26.09.01-alpha.1'), 'main')
-  assert.deepEqual(github().log, ['merge commits on', 'bypass ["User 77 pull_request"]', 'ready', 'merged', 'bypass []', 'merge commits off'])
+  assert.deepEqual(github().log, ['bypass ["User 77 always"]', 'ready', 'pushed', 'bypass []'])
   asBefore()
   // And the fork is on the newest from then on.
   assert.deepEqual(upgrade(fork).releases, [])
+})
+
+test('main is not moved from anywhere but where it was checked', (t) => {
+  const moved = opened(t, (state, { base, origin }) => {
+    others(base, origin, { more: 'ours\n' })
+  })
+  assert.throws(() => mergeUpgrade(moved.fork), /main has moved on since #12 was made/)
+  moved.asBefore()
+  assert.equal(git(moved.origin, 'show', 'main:version'), '1')
+})
+
+test('one that main has moved on from is made again from there, with what was done on it since', (t) => {
+  const { base, origin, fork, result } = opened(t)
+  // Something a check found was put right on it.
+  commit(fork, { fixed: 'yes\n' }, 'Put right')
+  git(fork, 'push', '-q')
+  const log = git(origin, 'reflog', '--format=%H', result.branch)
+  assert.deepEqual([upgrade(fork).open, upgrade(fork).merged], [true, []])
+  git(fork, 'switch', '-q', 'main')
+  assert.equal(upgrade(fork).open, true)
+  git(fork, 'switch', '-q', result.branch)
+  assert.equal(git(origin, 'reflog', '--format=%H', result.branch), log)
+  others(base, origin, { more: 'ours\n' })
+
+  // From the branch itself, where the first run left it.
+  const again = upgrade(fork)
+  assert.deepEqual([again.again, again.branch, again.merged, again.pushed], [true, result.branch, ['v26.09.01-alpha.1'], true])
+  assert.deepEqual(['version', 'more', 'fixed'].map((file) => git(origin, 'show', `${result.branch}:${file}`)), ['2', 'ours', 'yes'])
+  // Straight on top of main, with no merge of main in it.
+  git(origin, 'merge-base', '--is-ancestor', 'main', result.branch)
+  const [merge, ...rest] = messages(origin, `main..${result.branch}`)
+  assert.match(merge, /^Merge v26\.09\.01-alpha\.1 from /)
+  assert.deepEqual(rest, ['Put right'])
+})
+
+test('one that cannot be made again by itself is left as it was', (t) => {
+  const { base, origin, fork, result } = opened(t)
+  const before = git(origin, 'rev-parse', result.branch)
+  others(base, origin, { version: 'ours\n' })
+  assert.throws(() => upgrade(fork), /could not be made again by itself: v26.09.01-alpha.1 conflicts in version/)
+  assert.deepEqual([git(fork, 'rev-parse', 'HEAD'), git(fork, 'branch', '--show-current'), git(fork, 'status', '--porcelain'), git(origin, 'rev-parse', result.branch)], [before, result.branch, '', before])
 })
 
 test('nothing else is merged this way, nor an upgrade before its checks pass', (t) => {
@@ -299,7 +353,9 @@ test('nothing else is merged this way, nor an upgrade before its checks pass', (
   // A branch that only calls itself one.
   const false_ = opened(t, (state, { fork, release }) => {
     release('v26.09.01-alpha.2', { version: '3\n' })
-    git(fork, 'push', '-q', 'origin', 'origin/main:refs/heads/upgrade/v26.09.01-alpha.2')
+    git(fork, 'switch', '-q', '-c', 'false', 'origin/main')
+    commit(fork, { false: 'yes\n' }, 'Not it')
+    git(fork, 'push', '-q', 'origin', 'HEAD:refs/heads/upgrade/v26.09.01-alpha.2')
     state.pulls[0].headRefName = 'upgrade/v26.09.01-alpha.2'
   })
   assert.throws(() => mergeUpgrade(false_.fork), /does not have v26.09.01-alpha.2/)
@@ -319,9 +375,9 @@ test('nothing else is merged this way, nor an upgrade before its checks pass', (
   guest.untouched()
 })
 
-test('what was let through is not, whatever becomes of the merge', (t) => {
-  const refused = opened(t, (state) => { state.refuseMerge = true })
-  assert.throws(() => mergeUpgrade(refused.fork), /something went wrong/)
+test('who was let through is not, whatever becomes of the push', (t) => {
+  const refused = opened(t, (state) => { state.refusePush = true })
+  assert.throws(() => mergeUpgrade(refused.fork), /GitHub is away/)
   refused.asBefore()
   // Still nobody's to squash.
   assert.equal(refused.github().pulls[0].isDraft, true)
@@ -330,6 +386,10 @@ test('what was let through is not, whatever becomes of the merge', (t) => {
   const away = opened(t, (state) => { state.refusePut = [false, true] })
   mergeUpgrade(away.fork)
   away.asBefore()
+  // What it answers is a moment behind.
+  const slow = opened(t, (state) => { state.slow = 2 })
+  mergeUpgrade(slow.fork)
+  slow.asBefore()
   // Something else of the ruleset moved with it: put back whole, and nothing merged.
   const clobbered = opened(t, (state) => { state.clobbers = true })
   assert.throws(() => mergeUpgrade(clobbered.fork), /did not change as it was asked to/)
@@ -339,12 +399,11 @@ test('what was let through is not, whatever becomes of the merge', (t) => {
 
 test('a run that was cut short is put right by the next', (t) => {
   const { fork, github, asBefore } = opened(t, (state, { fork: at }) => {
-    writeFileSync(path.join(at, '.git/fg-dist-upgrade.json'), JSON.stringify({ repository: 'acme/org', setting: true, rulesets: [structuredClone(state.ruleset)] }))
-    state.allow_merge_commit = true
-    state.ruleset.bypass_actors = [{ actor_id: 77, actor_type: 'User', bypass_mode: 'pull_request' }]
+    writeFileSync(path.join(at, '.git/fg-dist-upgrade.json'), JSON.stringify({ repository: 'acme/org', rulesets: [structuredClone(state.ruleset)] }))
+    state.ruleset.bypass_actors = [{ actor_id: 77, actor_type: 'User', bypass_mode: 'always' }]
   })
   assert.equal(mergeUpgrade(fork).repaired, true)
-  assert.deepEqual(github().log.slice(0, 2), ['bypass []', 'merge commits off'])
+  assert.equal(github().log[0], 'bypass []')
   asBefore()
 })
 

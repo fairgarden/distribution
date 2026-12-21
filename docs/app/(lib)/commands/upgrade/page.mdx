@@ -54,20 +54,23 @@ files.
 pnpm dist upgrade --merge
 ```
 
-An upgrade has to be merged with a merge commit: that is how git knows that the
-fork has the release. Squashed, the next upgrade meets every change of this one
-again, as a conflict. And most repositories allow squashes only, which is worth
-keeping, for admins as well as anybody else.
-
-So merge commits stay off, and `--merge` lets one through:
+An upgrade has to go in as it is. Its merge is how git knows that the fork has
+the release: squashed, the next upgrade meets every change of this one again, as
+a conflict. GitHub's own button would squash it, or put a merge commit of its own
+beside the one there is. So this moves main forward to it instead:
 
 1. It finds the upgrade's pull request, and makes sure that it is one: a branch
-   of this repository's own that has upstream's release, with every check passed.
-2. It allows merge commits, and lets whoever runs it past the rules on main, by
-   a pull request only.
-3. It merges that pull request, as it was when it was checked.
-4. It puts the settings back as they were, whether or not the merge went
+   of this repository's own that has upstream's release, with every check passed,
+   and that starts from where main is now.
+2. It lets whoever runs it past main's rulesets.
+3. It pushes the very commit that was checked to main, never by force. GitHub
+   marks the pull request as merged.
+4. It puts the rulesets back as they were, whether or not the push went
    through. Cut short, the next run puts them back first.
+
+Where main has moved on since, it merges nothing: run `pnpm dist upgrade` again,
+and it makes the branch again from there, with whatever else was committed on it,
+for its checks to run on that.
 
 It takes an admin of the repository, signed in with `gh`. Rules an organization
 sets for all its repositories are not changed.
@@ -97,6 +100,6 @@ names.
 | `--to <release>` | go to this release instead of the newest |
 | `--dry-run` | say what it would merge, and what would conflict |
 | `--no-push` | merge on the branch here, and push nothing |
-| `--merge` | merge the pull request it opened, with a merge commit |
+| `--merge` | move main forward to the pull request it opened, once its checks pass |
 | `--direct` | merge onto main here and push it, with no pull request: for a repository whose rules let you |
 | `--url <git-url>` | what this is a fork of |

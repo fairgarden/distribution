@@ -2,6 +2,9 @@
 
 ## 0.1.0-alpha.13
 
+- `pnpm dist upgrade --merge` moves main forward to the commit that was checked, so an upgrade adds no merge commit beside its own; before, a ruleset that allows squashes only refused it. Where main has moved on since, `pnpm dist upgrade` makes the pull request again from there ([#30](https://github.com/fairgarden/distribution/pull/30))
+- An organization another follows, in `distribution.follows`, is not taken for one of its modules: its readme has no row for it, its workspace no override, and nothing is bumped or written there ([#30](https://github.com/fairgarden/distribution/pull/30))
+
 ## 0.1.0-alpha.12
 
 - `pnpm dist upgrade` brings a fork of a distribution to its newest release, as a pull request to merge with a merge commit. Where the newest conflicts, each release in between is merged in turn, and it goes on from there once a conflict is settled. On the newest already, it does nothing. `--merge` merges that pull request, and is the only way a merge commit goes in: what the repository's settings have against one is lifted for that merge alone ([#28](https://github.com/fairgarden/distribution/pull/28))

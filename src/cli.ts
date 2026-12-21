@@ -148,7 +148,7 @@ Options:
   --stable             A distribution's next release leaves its prerelease stages (next-version)
   --next <how>         prerelease, alpha, beta, rc, patch, minor, major or stable (next-version)
   --direct             Commit on main where this runs and push it, no pull request (next-version, upgrade)
-  --merge              Merge the upgrade's pull request with a merge commit, which nothing else is let through (upgrade)
+  --merge              Move main forward to the upgrade's pull request, once its checks pass (upgrade)
   --no-fetch           Use the refs already fetched (sync, bump)
   --dry-run            Report what would change without changing it
   --check              Verify instead of writing (readme, release, overrides)
@@ -1769,8 +1769,8 @@ const main = async (): Promise<number> => {
       const { repository, number, tag, base, repaired } = mergeUpgrade(root, { url: args.url })
       process.stdout.write(
         (repaired ? 'An earlier run was cut short: the settings it had changed are as they were.\n' : '') +
-          `Merged #${number} into ${base} of ${repository}, with a merge commit: it is on ${tag}.\n` +
-          'What the repository allows is as it was before.\n'
+          `Merged #${number}: ${base} of ${repository} is on ${tag}.\n` +
+          'Its rules are as they were before.\n'
       )
       return 0
     }
@@ -1783,6 +1783,10 @@ const main = async (): Promise<number> => {
       return 0
     }
     say(`${name}: ${from ?? 'no release'} -> ${releases.join(', ')}`)
+    if (result.open) {
+      say(`\n${branch} has it, and is up to date with ${base}. Once its checks pass: pnpm dist upgrade --merge`)
+      return 0
+    }
     if (args.dryRun) {
       say(conflict ? `\n${conflict.tag} would conflict in:\n${conflict.files.map((file) => `  ${file}`).join('\n')}` : '\nIt would merge cleanly.')
       if (conflict && releases.length > 1) say('\nEach release would then be merged in turn, up to the first that conflicts.')
@@ -1803,6 +1807,7 @@ const main = async (): Promise<number> => {
       )
       return 1
     }
+    if (result.again) say(`\n${base} has moved on: made ${branch} again from there.`)
     say(`\nMerged${merged.length > 1 ? ' each in turn' : ''} on ${branch}.${result.pushed ? ' Pushed.' : ' Left local.'}`)
     if (args.direct || !result.pushed) return 0
     say(result.pullRequest ? `\n${result.pullRequest}` : `\nOpen a pull request for ${branch}, into ${base}.`)

@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import { test, before } from 'node:test'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, writeFileSync, appendFileSync } from 'node:fs'
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { submodules, inspect, target, moveTo, repositoryRoot } from '../dist/submodules.js'
+import { submodules, inspect, target, moveTo, repositoryRoot, uninitialised } from '../dist/submodules.js'
 
 // Signing is off because it cannot prompt here, and file transport is allowed
 // so a submodule can point at a sibling directory.
@@ -137,4 +137,21 @@ test('refuses to move to a tag that does not exist', () => {
 
 test('skips fetching when asked, and reports when it was not attempted', () => {
   assert.equal(state('id').fetched, undefined)
+})
+
+test('an organization this one follows is a submodule, and no module', () => {
+  const at = path.join(root, 'package.json')
+  const listed = () => submodules(root).map((module) => module.relativePath)
+  assert.deepEqual(listed(), ['modules/id', 'modules/design', 'modules/members'])
+  writeFileSync(at, JSON.stringify({ name: '@acme/core', distribution: { follows: ['./modules/members/'] } }))
+  assert.deepEqual(listed(), ['modules/id', 'modules/design'])
+  // Nor one that has no checkout, which is only asked for of a module.
+  const file = path.join(root, '.gitmodules')
+  const before = readFileSync(file, 'utf8')
+  writeFileSync(file, `${before}[submodule "parents/acme/org"]\n\tpath = parents/acme/org\n\turl = https://example.invalid/org.git\n`)
+  assert.deepEqual(uninitialised(root), ['parents/acme/org'])
+  writeFileSync(at, JSON.stringify({ name: '@acme/core', distribution: { follows: ['parents/acme/org'] } }))
+  assert.deepEqual(uninitialised(root), [])
+  writeFileSync(file, before)
+  rmSync(at)
 })
