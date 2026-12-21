@@ -1,5 +1,7 @@
 # Changelog
 
+## 0.1.0-alpha.13
+
 ## 0.1.0-alpha.12
 
 - `pnpm dist upgrade` brings a fork of a distribution to its newest release, as a pull request to merge with a merge commit. Where the newest conflicts, each release in between is merged in turn, and it goes on from there once a conflict is settled. On the newest already, it does nothing. `--merge` merges that pull request, and is the only way a merge commit goes in: what the repository's settings have against one is lifted for that merge alone ([#28](https://github.com/fairgarden/distribution/pull/28))
