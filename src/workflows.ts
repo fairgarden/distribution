@@ -54,10 +54,11 @@ concurrency:
 jobs:
   canary:
     name: Publish canary
-    # Lockfile bumps do not warrant a canary.
+    # Lockfile bumps do not warrant a canary; and a fork has nothing of its own to publish.
     if: >
-      github.event_name == 'schedule'
-      || (github.event_name == 'push' && github.event.head_commit.author.name != 'renovate[bot]')
+      github.event.repository.fork != true
+      && (github.event_name == 'schedule'
+      || (github.event_name == 'push' && github.event.head_commit.author.name != 'renovate[bot]'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -99,7 +100,7 @@ jobs:
 
   release:
     name: Publish release
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event.repository.fork != true && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
       contents: write # Required for pushing the tag and creating the release
@@ -296,7 +297,8 @@ concurrency:
 jobs:
   canary:
     name: Publish canary
-    if: github.event_name == 'push' && github.event.head_commit.author.name != 'renovate[bot]'
+    # Not in a fork, which has nothing of its own to publish.
+    if: github.event.repository.fork != true && github.event_name == 'push' && github.event.head_commit.author.name != 'renovate[bot]'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -318,7 +320,7 @@ ${distributionSetup(false)}
 
   release:
     name: Publish release
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event.repository.fork != true && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
       contents: write # Required for pushing the tag and creating the release
@@ -382,18 +384,14 @@ ${distributionSetup(true)}
 })
 
 /**
- * The pull request check that keeps a changelog current.
- *
- * Every pull request has to add a line linking itself under the version being
- * worked on — or, in a distribution, every one that changes the
- * organization's policy — so a release's notes are written, and committed,
- * before it is released. A distribution is checked out with its submodules,
- * without which its workspace does not install.
+ * Everything a pull request is checked by: its changelog line, what fg-dist
+ * wrote, and, in a distribution, its policy. An organization's fork of one runs
+ * the last two: its rules are its own, and so is what it bumps or adds.
  */
-/** Everything a pull request is checked by: its changelog line, and what fg-dist wrote. */
 export const checkWorkflows = ({ submodules }: { submodules: boolean }): Files => ({
   ...changelogWorkflow({ submodules }),
   ...verifyWorkflow({ submodules }),
+  ...(submodules ? policiesWorkflow() : {}),
 })
 
 /** Node, pnpm, the workspace and fg-dist: what both checks run on. */
@@ -412,6 +410,31 @@ const checkSetup = `      - uses: pnpm/action-setup@v4
       - name: Build fg-dist
         run: pnpm --filter @fairgarden/distribution --include-workspace-root run --if-present build`
 
+/** What `upgradeJob` is called, on a pull request and in a ruleset that requires it. */
+export const UPGRADE_CHECK = 'Upgrade (do not squash)'
+
+/**
+ * Keeps an upgrade of a fork from being squashed: see `upgrade.ts`. No check
+ * can tell how a pull request is about to be merged, so this one fails on every
+ * upgrade, and is skipped, which counts as passed, on anything else. Required,
+ * it leaves an upgrade with no way in but `pnpm dist upgrade --merge`.
+ */
+const upgradeJob = `
+  upgrade:
+    name: ${UPGRADE_CHECK}
+    # Always fails, on an upgrade \`pnpm dist upgrade\` opened, and is skipped on
+    # anything else. A squash would lose which releases this repository has, and
+    # the next upgrade would conflict with this one. Make it a required status
+    # check on main, and nothing but \`pnpm dist upgrade --merge\` merges one.
+    if: startsWith(github.head_ref, 'upgrade/')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Say how it is merged
+        run: |
+          echo "::error title=Do not squash this::Once the other checks pass, merge it with: pnpm dist upgrade --merge"
+          exit 1
+`
+
 /**
  * The pull request check that what fg-dist writes is still true.
  *
@@ -427,7 +450,7 @@ export const verifyWorkflow = ({ submodules }: { submodules: boolean }): Files =
 # the readme's versions from the manifests${submodules ? ' and the pins, the workspace overrides\n# from the modules, turbo\'s policy tasks from the policy' : ''} — and goes stale when
 # that moves without it. This fails when one no longer says what is true, and
 # names the command that brings it back. Make this job a required status check
-# on main, or it only advises.
+# on main, or it only advises.${submodules ? '\n#\n# In a fork as well: a module bumped by hand there, or an app or a package\n# added, leaves the same files behind.' : ''}
 
 on:
   pull_request:
@@ -449,6 +472,85 @@ ${checkSetup}
 
       - name: Check what fg-dist writes is current
         run: pnpm run dist verify
+${submodules ? upgradeJob : ''}`,
+})
+
+/**
+ * The check on a distribution's policy: linted, and its tests run on top of
+ * every module's rules and of any parent's.
+ *
+ * Documents procedure keeps as files are checked as well, where there are any:
+ * one set of them, or one for each organization the distribution serves.
+ */
+export const policiesWorkflow = (): Files => ({
+  '.github/workflows/policies.yml': `name: Policies
+
+# The organization's rules, in policies/: that they are written well, that they
+# do what their examples say on top of every service's, and of any parent's,
+# and that the documents beside them say the same. In a fork as well: an
+# organization that forks this keeps its rules there.
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: policies-\${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  policies:
+    name: Lint and test the policies
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+          submodules: true # the services' own policies, and those of a parent it follows
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      # Only where they are developed in this workspace, as modules of the
+      # distribution. Everywhere else they are installed from npm, and this
+      # matches nothing.
+      - name: Build what checks them
+        run: pnpm --filter @fairgarden/policy --filter @fairgarden/distribution run --if-present build
+
+      - name: Lint
+        run: pnpm run dist policy lint
+
+      - name: Test
+        if: success() || failure()
+        run: pnpm run dist policy test
+
+      # Bylaws, policies and procedures kept as files: one set of them, or one
+      # for each organization it serves. Nothing to check where there are none.
+      - name: Check the documents
+        if: success() || failure()
+        run: |
+          find policies -maxdepth 2 -name organization.rego -not -path '*/node_modules/*' -printf '%h\\n' | sort > "\$RUNNER_TEMP/documents"
+          failed=0
+          while read -r documents; do
+            echo "::group::\$documents"
+            pnpm --filter @fairgarden/procedure run handbook check "\$GITHUB_WORKSPACE/\$documents" || failed=1
+            echo "::endgroup::"
+          done < "\$RUNNER_TEMP/documents"
+          exit "\$failed"
 `,
 })
 
@@ -516,6 +618,15 @@ export const writeRotationWorkflow = async (
   return relative
 }
 
+/**
+ * The pull request check that keeps a changelog current.
+ *
+ * Every pull request has to add a line linking itself under the version being
+ * worked on — or, in a distribution, every one that changes the
+ * organization's policy — so a release's notes are written, and committed,
+ * before it is released. A distribution is checked out with its submodules,
+ * without which its workspace does not install.
+ */
 export const changelogWorkflow = ({ submodules }: { submodules: boolean }): Files => ({
   '.github/workflows/changelog.yml': `name: Changelog
 
@@ -537,7 +648,7 @@ permissions:
 
 jobs:
   changelog:
-    name: Changelog entry
+    name: Changelog entry${submodules ? "\n    # Not in a fork: the changelog is this distribution's.\n    if: github.event.repository.fork != true" : ''}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout

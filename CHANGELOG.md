@@ -2,6 +2,9 @@
 
 ## 0.1.0-alpha.12
 
+- `pnpm dist upgrade` brings a fork of a distribution to its newest release, as a pull request to merge with a merge commit. Where the newest conflicts, each release in between is merged in turn, and it goes on from there once a conflict is settled. On the newest already, it does nothing. `--merge` merges that pull request, and is the only way a merge commit goes in: what the repository's settings have against one is lifted for that merge alone ([#28](https://github.com/fairgarden/distribution/pull/28))
+- A new distribution has a *Policies* workflow, which lints and tests `policies/` and checks the documents kept there. In a fork of a distribution, that and *Verify* run, and no longer the changelog check or publishing; and a pull request that upgrades it fails a check of its own, so that requiring it keeps anybody from squashing one. `pnpm dist workflows` adds what a distribution lacks, and with `--force` replaces the rest ([#28](https://github.com/fairgarden/distribution/pull/28))
+
 ## 0.1.0-alpha.11
 
 - `fg-dist policy lint` checks the organization's rules on top of the modules', with fg-policy's lint. `policy setup` and the scaffold write a starting `.regal/config.yaml` and `.markdownlint.jsonc` where there are none, and copy the Regal rules each module ships into `.regal/rules/<module>/`; a copy whose module no longer ships it is removed ([#26](https://github.com/fairgarden/distribution/pull/26))

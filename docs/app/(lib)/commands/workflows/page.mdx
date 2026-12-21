@@ -28,8 +28,17 @@ module without a `CHANGELOG.md` gets one, opened at the version it carries; one
 it has is never written over.
 
 In a distribution, the distribution gets the changelog check too — for pull
-requests changing its policy — with its own `CHANGELOG.md`. That makes nothing
-public; `--distribution`, below, is what publishes it.
+requests changing its policy — with its own `CHANGELOG.md`, and its policy is
+linted and tested. That makes nothing public; `--distribution`, below, is what
+publishes it. A distribution made with [`init`](/commands/init) has these from
+the start.
+
+## In a fork
+
+An organization that forks a distribution gets its workflows with it. There,
+only what is about the fork's own work runs: *Policies*, and *Verify*, which
+notices a module bumped by hand, or an app or a package added. The changelog
+check and publishing are the original's, and are skipped.
 
 ## The distribution itself
 
@@ -51,6 +60,7 @@ built, since what a distribution publishes is its manifest and its policy.
 | `.github/workflows/publish.yml` | the canary and release jobs; the release's notes come from the changelog, and main moves on straight after |
 | `.github/workflows/changelog.yml` | the pull request check for a changelog line |
 | `.github/workflows/verify.yml` | the pull request check that what fg-dist writes is current — see [`verify`](/commands/verify) |
+| `.github/workflows/policies.yml` | in a distribution: its [policy](/overview/policies) linted and tested, and the documents kept there checked |
 | `CHANGELOG.md` | where each pull request's line goes, when the module has none |
 | `.github/actions/publish-prepare/action.yml` | install and build, shared by both |
 | `package.json` | the release scripts, `@fairgarden/distribution`, `packageManager` |

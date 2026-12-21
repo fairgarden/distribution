@@ -1,0 +1,355 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { describeUpgrade, mergeUpgrade, pendingReleases, unpassed, upgrade } from '../dist/upgrade.js'
+import { UPGRADE_CHECK } from '../dist/workflows.js'
+
+// Reach the git processes the code under test spawns.
+process.env.GIT_CONFIG_COUNT = '2'
+process.env.GIT_CONFIG_KEY_0 = 'commit.gpgsign'
+process.env.GIT_CONFIG_VALUE_0 = 'false'
+process.env.GIT_CONFIG_KEY_1 = 'protocol.file.allow'
+process.env.GIT_CONFIG_VALUE_1 = 'always'
+process.env.GIT_AUTHOR_NAME = 'test'
+process.env.GIT_AUTHOR_EMAIL = 'test@example.invalid'
+process.env.GIT_COMMITTER_NAME = 'test'
+process.env.GIT_COMMITTER_EMAIL = 'test@example.invalid'
+
+const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+const read = (cwd, file) => readFileSync(path.join(cwd, file), 'utf8')
+const commit = (cwd, files, message) => {
+  for (const [file, content] of Object.entries(files)) {
+    mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true })
+    writeFileSync(path.join(cwd, file), content)
+  }
+  git(cwd, 'add', '-A')
+  git(cwd, 'commit', '-qm', message)
+}
+
+const GITMODULES = '[submodule "apps/widget"]\n\tpath = apps/widget\n\turl = https://example.invalid/widget.git\n'
+
+/** A distribution with one release out, and a fork of it: `core` is where its people work, `fork` where the fork's do. */
+const setup = () => {
+  const base = mkdtempSync(path.join(tmpdir(), 'upgrade-'))
+  const core = path.join(base, 'core')
+  mkdirSync(core)
+  git(core, 'init', '-q', '-b', 'main')
+  commit(core, { '.gitmodules': GITMODULES, version: '1\n', settings: 'one\n', 'package.json': '{"name":"@acme/core"}' }, 'Start')
+  git(core, 'tag', 'v26.09.01-alpha.0')
+  const origin = path.join(base, 'fork.git')
+  git(base, 'clone', '-q', '--bare', core, origin)
+  git(origin, 'tag', '-d', 'v26.09.01-alpha.0')
+  const fork = path.join(base, 'fork')
+  git(base, 'clone', '-q', origin, fork)
+  git(fork, 'remote', 'add', 'upstream', core)
+  const release = (tag, files) => {
+    commit(core, files, `Release ${tag}`)
+    git(core, 'tag', tag)
+  }
+  /** What the fork has of its own, on its main. */
+  const own = (files, message = 'Our own') => {
+    git(fork, 'switch', '-q', 'main')
+    commit(fork, files, message)
+    git(fork, 'push', '-q', 'origin', 'main')
+  }
+  return { base, core, origin, fork, release, own }
+}
+const messages = (cwd, range) => git(cwd, 'log', '--first-parent', '--reverse', '--format=%s', range).split('\n')
+
+test('a fork takes the newest release, and never what came after it', () => {
+  const { core, origin, fork, release, own } = setup()
+  own({ policies: 'ours\n' })
+  release('v26.09.01-alpha.1', { version: '2\n' })
+  release('v26.09.01-alpha.2', { version: '3\n' })
+  commit(core, { version: 'unreleased\n' }, 'Work since')
+
+  const result = upgrade(fork)
+  assert.deepEqual([result.from, result.releases, result.merged], ['v26.09.01-alpha.0', ['v26.09.01-alpha.1', 'v26.09.01-alpha.2'], ['v26.09.01-alpha.2']])
+  assert.equal(git(fork, 'branch', '--show-current'), 'upgrade/v26.09.01-alpha.2')
+  assert.equal(git(origin, 'show', 'upgrade/v26.09.01-alpha.2:version'), '3')
+  assert.equal(git(origin, 'show', 'upgrade/v26.09.01-alpha.2:policies'), 'ours')
+  // One commit for all of it, with both histories in it; and main is where it was.
+  assert.equal(git(fork, 'log', '-1', '--format=%p').split(' ').length, 2)
+  assert.equal(git(origin, 'show', 'main:version'), '1')
+  // Its tags stay out of the fork's own.
+  assert.equal(git(fork, 'tag'), '')
+})
+
+test('a fork on the newest release is left alone', () => {
+  const { core, fork, own } = setup()
+  own({ policies: 'ours\n' })
+  commit(core, { version: 'unreleased\n' }, 'Work since')
+  const before = git(fork, 'rev-parse', 'HEAD')
+  const result = upgrade(fork)
+  assert.deepEqual([result.from, result.releases, result.merged, result.pushed], ['v26.09.01-alpha.0', [], [], false])
+  assert.deepEqual([git(fork, 'rev-parse', 'HEAD'), git(fork, 'branch', '--show-current')], [before, 'main'])
+})
+
+test('where the newest conflicts, each release is merged in turn, and stops at the one that does', () => {
+  const { origin, fork, release, own } = setup()
+  own({ settings: 'ours\n' })
+  release('v26.09.01-alpha.1', { version: '2\n' })
+  release('v26.09.01-alpha.2', { settings: 'two\n' })
+  release('v26.09.01-alpha.3', { version: '4\n' })
+
+  const stopped = upgrade(fork)
+  assert.deepEqual(stopped.merged, ['v26.09.01-alpha.1'])
+  assert.deepEqual(stopped.conflict, { tag: 'v26.09.01-alpha.2', files: ['settings'] })
+  assert.equal(stopped.pushed, false)
+  // Left for somebody to settle, and nothing else is done until they have.
+  assert.match(read(fork, 'settings'), /<<<<<<< /)
+  assert.throws(() => upgrade(fork), /merge is under way/)
+
+  writeFileSync(path.join(fork, 'settings'), 'ours, and two\n')
+  git(fork, 'add', 'settings')
+  git(fork, 'commit', '-q', '--no-edit')
+  const rest = upgrade(fork)
+  assert.deepEqual([rest.from, rest.merged, rest.conflict, rest.pushed], ['v26.09.01-alpha.0', ['v26.09.01-alpha.3'], undefined, true])
+  assert.deepEqual(rest.releases, ['v26.09.01-alpha.1', 'v26.09.01-alpha.2', 'v26.09.01-alpha.3'])
+  assert.equal(git(origin, 'show', `${rest.branch}:version`), '4')
+  assert.equal(git(origin, 'show', `${rest.branch}:settings`), 'ours, and two')
+  assert.deepEqual(messages(fork, 'origin/main..HEAD').map((message) => /v[\d.a-z-]+/.exec(message)[0]), ['v26.09.01-alpha.1', 'v26.09.01-alpha.2', 'v26.09.01-alpha.3'])
+})
+
+test('one release at a time gets past what the newest alone would conflict with', () => {
+  const { fork, release, own } = setup()
+  // The fork took this change early, as the first release has it; the second then changes it again.
+  own({ settings: 'two\n' })
+  release('v26.09.01-alpha.1', { settings: 'two\n' })
+  release('v26.09.01-alpha.2', { settings: 'three\n' })
+  const result = upgrade(fork, { push: false })
+  assert.deepEqual([result.merged, result.conflict], [['v26.09.01-alpha.1', 'v26.09.01-alpha.2'], undefined])
+  assert.equal(read(fork, 'settings'), 'three\n')
+})
+
+test('a dry run says what would conflict, and writes nothing', () => {
+  const { origin, fork, release, own } = setup()
+  own({ settings: 'ours\n' })
+  release('v26.09.01-alpha.1', { settings: 'two\n' })
+  const before = git(fork, 'rev-parse', 'HEAD')
+  assert.deepEqual(upgrade(fork, { dryRun: true }).conflict, { tag: 'v26.09.01-alpha.1', files: ['settings'] })
+  assert.deepEqual([git(fork, 'rev-parse', 'HEAD'), git(fork, 'status', '--porcelain'), git(origin, 'branch', '--format=%(refname:short)')], [before, '', 'main'])
+})
+
+test('a fork with nothing of its own is moved to the release, with no commit beside it', () => {
+  const { core, fork, origin, release } = setup()
+  release('v26.09.01-alpha.1', { version: '2\n' })
+  const result = upgrade(fork, { direct: true })
+  assert.deepEqual([result.branch, result.pushed], ['main', true])
+  assert.equal(git(origin, 'rev-parse', 'main'), git(core, 'rev-parse', 'v26.09.01-alpha.1'))
+})
+
+test('--direct pushes the merge to main, from an up-to-date main only', () => {
+  const { base, origin, fork, release, own } = setup()
+  own({ policies: 'ours\n' })
+  release('v26.09.01-alpha.1', { version: '2\n' })
+  git(fork, 'switch', '-q', '-c', 'elsewhere')
+  assert.throws(() => upgrade(fork, { direct: true }), /Switch to it first/)
+  git(fork, 'switch', '-q', 'main')
+  const other = path.join(base, 'other')
+  git(base, 'clone', '-q', origin, other)
+  commit(other, { more: 'ours\n' }, 'More')
+  git(other, 'push', '-q')
+  assert.throws(() => upgrade(fork, { direct: true }), /behind origin/)
+  git(fork, 'pull', '-q')
+  assert.equal(upgrade(fork, { direct: true }).pushed, true)
+  assert.deepEqual([git(origin, 'show', 'main:version'), git(origin, 'show', 'main:more')], ['2', 'ours'])
+})
+
+test('releases go by their version, and a stable fork stays off prereleases unless told', () => {
+  const { fork, release, own } = setup()
+  own({ policies: 'ours\n' })
+  for (let n = 1; n <= 10; n += 1) release(`v26.09.01-alpha.${n}`, { version: `alpha ${n}\n` })
+  assert.equal(upgrade(fork, { dryRun: true }).releases.at(-1), 'v26.09.01-alpha.10')
+  release('v26.09.01', { version: 'stable\n' })
+  assert.deepEqual(upgrade(fork, { direct: true }).releases.at(-1), 'v26.09.01')
+  release('v26.10.01-alpha.0', { version: 'next\n' })
+  assert.deepEqual(upgrade(fork, { dryRun: true }).releases, [])
+  assert.deepEqual(upgrade(fork, { dryRun: true, to: '26.10.01-alpha.0' }).releases, ['v26.10.01-alpha.0'])
+  assert.throws(() => upgrade(fork, { dryRun: true, to: 'v27.01.01' }), /no release v27.01.01/)
+  assert.equal(pendingReleases(fork, 'HEAD').current, 'v26.09.01')
+})
+
+test('a tag of the fork’s own with a release’s name is neither taken for it nor written over', () => {
+  const { fork, release, own } = setup()
+  own({ policies: 'ours\n' })
+  git(fork, 'tag', 'v26.09.01-alpha.1')
+  const ours = git(fork, 'rev-parse', 'v26.09.01-alpha.1')
+  release('v26.09.01-alpha.1', { version: '2\n' })
+  assert.deepEqual(upgrade(fork, { push: false }).merged, ['v26.09.01-alpha.1'])
+  assert.deepEqual([read(fork, 'version'), git(fork, 'rev-parse', 'v26.09.01-alpha.1')], ['2\n', ours])
+})
+
+test('changes that are not committed stop it before anything is merged', () => {
+  const { fork, release, own } = setup()
+  own({ policies: 'ours\n' })
+  release('v26.09.01-alpha.1', { version: '2\n' })
+  writeFileSync(path.join(fork, 'policies'), 'half written\n')
+  assert.throws(() => upgrade(fork), /not committed/)
+  assert.equal(read(fork, 'version'), '1\n')
+})
+
+test('a merge that could not be committed is undone, and is no conflict', () => {
+  const { fork, release, own } = setup()
+  own({ policies: 'ours\n' })
+  release('v26.09.01-alpha.1', { version: '2\n' })
+  git(fork, 'config', 'commit.gpgsign', 'true')
+  git(fork, 'config', 'gpg.program', '/bin/false')
+  const [count, value] = [process.env.GIT_CONFIG_COUNT, process.env.GIT_CONFIG_VALUE_0]
+  process.env.GIT_CONFIG_VALUE_0 = 'true'
+  try {
+    assert.throws(() => upgrade(fork, { push: false }), /Could not merge v26.09.01-alpha.1/)
+  } finally {
+    Object.assign(process.env, { GIT_CONFIG_COUNT: count, GIT_CONFIG_VALUE_0: value })
+  }
+  assert.equal(git(fork, 'status', '--porcelain'), '')
+})
+
+test('the pull request says which releases it brings, and how it has to be merged', () => {
+  const { title, body } = describeUpgrade({ upstream: 'git@github.com:acme/core.git', from: 'v26.09.01-alpha.0', releases: ['v26.09.01-alpha.1', 'v26.09.01-alpha.2'] })
+  assert.equal(title, 'Upgrade to v26.09.01-alpha.2 of acme/core')
+  assert.match(body, /\[v26\.09\.01-alpha\.1\]\(https:\/\/github\.com\/acme\/core\/releases\/tag\/v26\.09\.01-alpha\.1\)/)
+  assert.match(body, /pnpm dist upgrade --merge/)
+})
+
+test('the command says where it stopped, and fails; and says so when there is nothing to do', () => {
+  const { fork, release, own } = setup()
+  const cli = (...args) => spawnSync('node', [fileURLToPath(new URL('../dist/cli.js', import.meta.url)), 'upgrade', '--no-push', ...args], { cwd: fork, encoding: 'utf8' })
+  assert.match(cli().stdout, /is the newest release of .*: nothing to do/)
+  own({ settings: 'ours\n' })
+  release('v26.09.01-alpha.1', { settings: 'two\n' })
+  const stopped = cli()
+  assert.equal(stopped.status, 1)
+  assert.match(stopped.stdout, /v26\.09\.01-alpha\.1 conflicts in:\n {2}settings/)
+  assert.match(stopped.stdout, /run this again/)
+})
+
+/*
+ * Merging it, on a stand-in for GitHub that refuses what GitHub does.
+ */
+
+const PASSED = [{ name: 'Lint and test the policies', status: 'COMPLETED', conclusion: 'SUCCESS' }, { name: 'Changelog entry', status: 'COMPLETED', conclusion: 'SKIPPED' }, { name: UPGRADE_CHECK, status: 'COMPLETED', conclusion: 'FAILURE' }]
+const RULES = [{ type: 'required_linear_history' }, { type: 'pull_request', parameters: { allowed_merge_methods: ['squash'] } }, { type: 'required_signatures' }]
+
+/** A fork on GitHub that allows squashes only, with its upgrade open and every check passed; `change` is made to what GitHub has. */
+const opened = (t, change = () => {}) => {
+  const made = setup()
+  made.own({ policies: 'ours\n' })
+  made.release('v26.09.01-alpha.1', { version: '2\n' })
+  const bin = path.join(made.base, 'bin')
+  mkdirSync(bin)
+  symlinkSync(fileURLToPath(new URL('./fake-gh.js', import.meta.url)), path.join(bin, 'gh'))
+  const file = path.join(made.base, 'github.json')
+  const github = () => JSON.parse(readFileSync(file, 'utf8'))
+  const settings = { allow_merge_commit: false, admin: true, ruleset: { id: 9, name: 'Main', target: 'branch', enforcement: 'active', conditions: { ref_name: { include: ['~DEFAULT_BRANCH'], exclude: [] } }, rules: RULES, bypass_actors: [], source_type: 'Repository' } }
+  writeFileSync(file, JSON.stringify({ origin: made.origin, pulls: [], log: [], ...settings }))
+
+  const before = { ...process.env }
+  Object.assign(process.env, { PATH: `${bin}${path.delimiter}${before.PATH}`, FAKE_GH: file, GIT_CONFIG_COUNT: '3', GIT_CONFIG_KEY_2: `url.${made.origin}.insteadOf`, GIT_CONFIG_VALUE_2: 'https://github.com/acme/org.git' })
+  t.after(() => {
+    for (const key of ['PATH', 'FAKE_GH', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_2', 'GIT_CONFIG_VALUE_2']) {
+      if (before[key] === undefined) delete process.env[key]
+      else process.env[key] = before[key]
+    }
+  })
+  git(made.fork, 'remote', 'set-url', 'origin', 'https://github.com/acme/org.git')
+  const result = upgrade(made.fork)
+  const state = github()
+  state.pulls[0].statusCheckRollup = PASSED
+  change(state, made)
+  writeFileSync(file, JSON.stringify(state))
+  /** What the repository allows, as it was from the start. */
+  const asBefore = () => {
+    const { allow_merge_commit, admin, ruleset } = github()
+    assert.deepEqual({ allow_merge_commit, ruleset, admin: true }, { allow_merge_commit: false, ruleset: settings.ruleset, admin: true }, `${admin}`)
+    assert.equal(existsSync(path.join(made.fork, '.git/fg-dist-upgrade.json')), false)
+  }
+  return { ...made, result, github, asBefore, untouched: () => { asBefore(); assert.deepEqual(github().log, []); assert.equal(git(made.origin, 'show', 'main:version'), '1') } }
+}
+
+test('the pull request is a draft, which nobody can squash', (t) => {
+  const { result, github } = opened(t)
+  assert.equal(result.pullRequest, 'https://github.com/acme/org/pull/12')
+  assert.equal(github().pulls[0].isDraft, true)
+})
+
+test('an upgrade is merged with a merge commit, let through for whoever runs it and that long', (t) => {
+  const { core, origin, fork, github, asBefore } = opened(t)
+  const merged = mergeUpgrade(fork)
+  assert.deepEqual([merged.number, merged.tag, merged.base, merged.repaired], [12, 'v26.09.01-alpha.1', 'main', false])
+  assert.equal(git(origin, 'show', 'main:version'), '2')
+  git(origin, 'merge-base', '--is-ancestor', git(core, 'rev-parse', 'v26.09.01-alpha.1'), 'main')
+  assert.deepEqual(github().log, ['merge commits on', 'bypass ["User 77 pull_request"]', 'ready', 'merged', 'bypass []', 'merge commits off'])
+  asBefore()
+  // And the fork is on the newest from then on.
+  assert.deepEqual(upgrade(fork).releases, [])
+})
+
+test('nothing else is merged this way, nor an upgrade before its checks pass', (t) => {
+  const none = opened(t, (state, { fork }) => {
+    git(fork, 'push', '-q', 'origin', 'origin/main:refs/heads/a-feature')
+    state.pulls[0].headRefName = 'a-feature'
+  })
+  assert.throws(() => mergeUpgrade(none.fork), /no upgrade to merge/)
+  none.untouched()
+  // A branch that only calls itself one.
+  const false_ = opened(t, (state, { fork, release }) => {
+    release('v26.09.01-alpha.2', { version: '3\n' })
+    git(fork, 'push', '-q', 'origin', 'origin/main:refs/heads/upgrade/v26.09.01-alpha.2')
+    state.pulls[0].headRefName = 'upgrade/v26.09.01-alpha.2'
+  })
+  assert.throws(() => mergeUpgrade(false_.fork), /does not have v26.09.01-alpha.2/)
+  false_.untouched()
+  const other = opened(t, (state) => { state.pulls[0].isCrossRepository = true })
+  assert.throws(() => mergeUpgrade(other.fork), /no upgrade to merge/)
+  for (const [checks, says] of [
+    [[...PASSED, { name: 'Verify', status: 'COMPLETED', conclusion: 'FAILURE' }], /checks failed on #12.*\n {2}Verify/],
+    [[...PASSED, { name: 'Verify', status: 'IN_PROGRESS', conclusion: '' }], /still running on #12.*\n {2}Verify/],
+  ]) {
+    const waiting = opened(t, (state) => { state.pulls[0].statusCheckRollup = checks })
+    assert.throws(() => mergeUpgrade(waiting.fork), says)
+    waiting.untouched()
+  }
+  const guest = opened(t, (state) => { state.admin = false })
+  assert.throws(() => mergeUpgrade(guest.fork), /Only an admin/)
+  guest.untouched()
+})
+
+test('what was let through is not, whatever becomes of the merge', (t) => {
+  const refused = opened(t, (state) => { state.refuseMerge = true })
+  assert.throws(() => mergeUpgrade(refused.fork), /something went wrong/)
+  refused.asBefore()
+  // Still nobody's to squash.
+  assert.equal(refused.github().pulls[0].isDraft, true)
+  assert.equal(git(refused.origin, 'show', 'main:version'), '1')
+  // GitHub was away for a moment.
+  const away = opened(t, (state) => { state.refusePut = [false, true] })
+  mergeUpgrade(away.fork)
+  away.asBefore()
+  // Something else of the ruleset moved with it: put back whole, and nothing merged.
+  const clobbered = opened(t, (state) => { state.clobbers = true })
+  assert.throws(() => mergeUpgrade(clobbered.fork), /did not change as it was asked to/)
+  clobbered.asBefore()
+  assert.equal(git(clobbered.origin, 'show', 'main:version'), '1')
+})
+
+test('a run that was cut short is put right by the next', (t) => {
+  const { fork, github, asBefore } = opened(t, (state, { fork: at }) => {
+    writeFileSync(path.join(at, '.git/fg-dist-upgrade.json'), JSON.stringify({ repository: 'acme/org', setting: true, rulesets: [structuredClone(state.ruleset)] }))
+    state.allow_merge_commit = true
+    state.ruleset.bypass_actors = [{ actor_id: 77, actor_type: 'User', bypass_mode: 'pull_request' }]
+  })
+  assert.equal(mergeUpgrade(fork).repaired, true)
+  assert.deepEqual(github().log.slice(0, 2), ['bypass []', 'merge commits off'])
+  asBefore()
+})
+
+test('a check counts by its latest run, and the one that is there to fail never does', () => {
+  const run = (name, conclusion, startedAt) => ({ name, status: 'COMPLETED', conclusion, startedAt })
+  assert.deepEqual(unpassed([run('a', 'FAILURE', '2026-01-01T00:00:00Z'), run('a', 'SUCCESS', '2026-01-02T00:00:00Z'), run(UPGRADE_CHECK, 'FAILURE', '')]), { failed: [], pending: [] })
+  assert.deepEqual(unpassed([{ context: 'Vercel', state: 'PENDING' }, { context: 'Other', state: 'ERROR' }, run('b', 'CANCELLED', '')]), { failed: ['Other', 'b'], pending: ['Vercel'] })
+})
