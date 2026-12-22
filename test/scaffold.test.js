@@ -228,14 +228,18 @@ test("a distribution has a place for the organization's policy, built once by tu
     })
     const policies = readJson(root, 'policies/package.json')
     assert.equal(policies.name, '@acme/core-policies')
-    assert.equal(policies.scripts.build, 'fg-dist policy build')
+    assert.equal(policies.scripts.build, 'fg-dist policy build --minify')
     assert.equal(policies.scripts.lint, 'fg-dist policy lint')
     // Regal reads the repository's own configuration, in an editor and in lint alike.
     assert.match(readFileSync(path.join(root, '.regal/config.yaml'), 'utf8'), /directory-package-mismatch:\n(?:\s+#.*\n)+\s+level: ignore/)
-    assert.ok(policies.devDependencies['@fairgarden/policy'])
+    // Neither older one knows `--minify`.
+    assert.equal(policies.devDependencies['@fairgarden/policy'], '^0.1.0-alpha.5')
+    assert.equal(policies.devDependencies['@fairgarden/distribution'], '^0.1.0-alpha.13')
   }
   const root = await scaffold(distributionRepo('@acme/core'))
-  assert.match(readJson(root, 'apps/monolith/package.json').scripts.build, /^fg-dist policy use && next build$/)
+  const { scripts } = readJson(root, 'apps/monolith/package.json')
+  assert.match(scripts.build, /^fg-dist policy use --minify && next build$/)
+  assert.match(scripts.dev, /^fg-dist policy use --minify && next dev /)
 })
 
 test('a monolith repo runs the monolith, or each app on its own, and never the docs', async () => {

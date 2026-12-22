@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdir, readFile } from 'node:fs/promises'
 import { addModule } from './add-module.ts'
+import { markDeployed, startDeployment } from './deployed.ts'
 import { extractModule } from './extract.ts'
 import { writeReadmes } from './readme.ts'
 import { verify } from './verify.ts'
@@ -134,7 +135,8 @@ Commands:
   policy test          Test each module's rules, then the organization's on top of them
   policy lint          Check the organization's rules compile on the modules' and pass Regal,
                        as the repository's .regal/config.yaml sets it
-  policy use           Put the built policy beside this service, for it to run
+  policy use           Put the built policy beside this service, for it to run and to show; with
+                       --minify or --only <namespace>, and a smaller bundle for it to run instead
   policy setup         Have turbo build the policy once, before each service that uses it,
                        give Regal a configuration if the repository has none, and copy
                        the Regal rules each module ships into .regal/rules/<module>/
@@ -172,6 +174,9 @@ Options:
   --pr <number>        The pull request to check, outside GitHub Actions (changelog check)
   --repo <owner/name>  The repository its link names, outside GitHub Actions (changelog check)
   --out <file>         Where policy build writes the bundle (default: policies/dist/)
+  --minify             Write the policy without what is only for people to read, too (policy build); run that (policy use)
+  --split              Write each namespace's decisions as a bundle of their own too (policy build)
+  --only <namespace>   Run one namespace's decisions alone, as fairgarden.members (policy use)
   --build              As a build step: only where builds migrate, see the docs (migrate)
   --status             What has run and what is pending, changing nothing (migrate)
   --rollback           Roll back the latest migration, --steps N of them, or all after --to TAG (migrate)
@@ -203,6 +208,9 @@ interface Args {
   bump: 'patch' | 'minor' | 'major' | undefined
   id: string | undefined
   out: string | undefined
+  minify: boolean
+  split: boolean
+  only: string | undefined
   to: string | undefined
   base: string | undefined
   distribution: boolean
@@ -244,6 +252,9 @@ const parseArgs = (argv: string[]): Args => {
     bump: undefined,
     id: undefined,
     out: undefined,
+    minify: false,
+    split: false,
+    only: undefined,
     to: undefined,
     base: undefined,
     distribution: false,
@@ -284,6 +295,12 @@ const parseArgs = (argv: string[]): Args => {
       args.redeploy = false
     } else if (arg === '--yes' || arg === '-y') {
       args.yes = true
+    } else if (arg === '--minify') {
+      args.minify = true
+    } else if (arg === '--split') {
+      args.split = true
+    } else if (arg === '--only') {
+      args.only = value()
     } else if (arg === '--status') {
       args.status = true
     } else if (arg === '--rollback') {
@@ -1058,12 +1075,15 @@ const main = async (): Promise<number> => {
 
   if (args.command === 'policy') {
     const [action] = args.names
+    // Each would be passed over, and the whole policy built or run in its place.
+    if (action === 'use' && args.split) throw new Error('A service runs one bundle: say which namespace it asks, with --only.')
+    if (action === 'build' && args.only !== undefined) throw new Error('policy build writes every namespace, with --split; --only is for policy use.')
     if (action === 'use') {
-      const { policy, status } = usePolicy(args.cwd)
+      const { policy, status, bundle } = usePolicy(args.cwd, { minify: args.minify, only: args.only })
       process.stdout.write(
         policy
           ? status === 0
-            ? `Using ${path.relative(args.cwd, policy.built) || policy.built}.\n`
+            ? `Using ${path.relative(args.cwd, bundle ?? policy.built)}.\n`
             : ''
           : 'No organization policy here: the built-in rules decide.\n'
       )
@@ -1074,7 +1094,7 @@ const main = async (): Promise<number> => {
       process.stderr.write(`There is no organization policy here: no ${POLICIES}/.manifest above ${args.cwd}.\n`)
       return 1
     }
-    if (action === 'build') return buildPolicy(policy, args.cwd, args.out)
+    if (action === 'build') return buildPolicy(policy, args.cwd, args.out, { minify: args.minify, split: args.split })
     if (action === 'test') return testPolicy(policy, args.cwd)
     if (action === 'lint') return lintPolicy(policy, args.cwd)
     if (action === 'setup') {
@@ -1160,6 +1180,11 @@ const main = async (): Promise<number> => {
 
     let skipping = false
     if (args.build) {
+      // Whether or not it migrates: a preview is a deployment too.
+      const deployed = markDeployed(root)
+      if (deployed) {
+        process.stdout.write(`Deployed ${deployed.at}${deployed.commit ? ` from ${deployed.commit.slice(0, 7)}` : ''}: ${deployed.files.join(', ')}\n`)
+      }
       const decision = inBuild(process.env)
       skipping = !decision.migrate
       process.stdout.write(`${skipping ? 'Not migrating' : 'Migrating'}: ${decision.reason}.\n`)
@@ -1861,6 +1886,8 @@ const envCommand = async (args: Args): Promise<number> => {
 
   // The build's own check: what this deployment is about to run with.
   if (action === 'check' && args.build) {
+    // The first step of a deployment, whatever it goes on to check.
+    startDeployment(args.cwd)
     const gate = process.env.FG_ENV_CHECK
     if (gate === 'skip') {
       process.stdout.write('Not checking the environment: FG_ENV_CHECK is skip.\n')

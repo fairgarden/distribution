@@ -39,7 +39,7 @@ export {
 export type { Distribution, ExtendsReport, FloorViolation } from './extends.ts'
 
 export { buildPolicy, findPolicy, setupTurbo, testPolicy, turboTasks, usePolicy } from './policy.ts'
-export type { DistributionPolicy } from './policy.ts'
+export type { DistributionPolicy, SmallerBundles, UsedBundle } from './policy.ts'
 
 export { contribute, distributionBranch, forkModule, integrate, unforkModule } from './forks.ts'
 export type { ContributeResult, ForkResult, Integration, UnforkResult } from './forks.ts'

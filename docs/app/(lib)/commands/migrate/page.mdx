@@ -149,6 +149,32 @@ The migrator is `@fairgarden/distribution/migrations`, which the app also uses
 for its embedded development database — the same code, so they agree on what
 has run.
 
+## When a deployment was made
+
+An app may have to know when it was deployed, or from which commit: which of two
+deployments is the later, say. Its build cannot tell it, because turbo gives back
+an earlier build where nothing it reads has changed, and that one's time with it.
+So the app names a file:
+
+```json
+"fairgarden": {
+  "deployed": ".acme/deployed.json"
+}
+```
+
+Its build leaves one there, in the project that is built, with `{}` in it, and
+has Next bring it along in `outputFileTracingIncludes`. Every deployment then
+writes into it, from a cached build or not, and whether or not it migrates:
+
+```json
+{ "at": "2026-12-21T09:00:00.000Z", "commit": "b08aa19…" }
+```
+
+`at` is when the deployment began, which is when
+[`env check --build`](/commands/env) ran, so of two that build at once, the one
+started last is the later even if it finishes first. `commit` is there where
+Vercel or git says it. An app built without this step finds `{}`.
+
 ## Exit codes
 
 | | |

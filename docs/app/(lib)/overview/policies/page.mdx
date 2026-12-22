@@ -63,17 +63,19 @@ they run, so a decision can always be read beside the rules that made it.
 `policies/` is a workspace package, so turbo builds it once and caches it:
 
 ```json
-{ "name": "@acme/core-policies", "scripts": { "build": "fg-dist policy build", "test": "fg-dist policy test", "lint": "fg-dist policy lint" } }
+{ "name": "@acme/core-policies", "scripts": { "build": "fg-dist policy build --minify", "test": "fg-dist policy test", "lint": "fg-dist policy lint" } }
 ```
 
 Each service that runs it takes a copy during its build:
 
 ```json
-{ "build": "fg-dist policy use && next build" }
+{ "build": "fg-dist policy use --minify && next build" }
 ```
 
 and [`pnpm dist policy setup`](/commands/policy#setup) tells turbo to build the
-policy before each of them. Nothing is published and nothing is signed: each
+policy before each of them. The copy is two files: a
+[minified](/commands/policy#use) one that decides, and the whole one, to show
+to members or share with them. Nothing is published and nothing is signed: each
 deployment runs what is in the commit it was built from. A service built on
 its own, outside a distribution, has no policy to copy, and its built-in
 rules decide.
