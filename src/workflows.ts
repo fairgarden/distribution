@@ -415,24 +415,68 @@ export const UPGRADE_CHECK = 'Upgrade (do not squash)'
 
 /**
  * Keeps an upgrade of a fork from being squashed: see `upgrade.ts`. No check
- * can tell how a pull request is about to be merged, so this one fails on every
- * upgrade, and is skipped, which counts as passed, on anything else. Required,
- * it leaves an upgrade with no way in but `pnpm dist upgrade --merge`.
+ * can tell how a pull request is about to be merged, so this has every upgrade
+ * wait, and passes anything else. Required, it leaves an upgrade with no way in
+ * but `pnpm dist upgrade --merge`, which then says here that it is merged: the
+ * commit is main's from then on, and a check that failed on it would show there
+ * for good.
+ *
+ * An upgrade is told by what it brings, commits of the distribution this is a
+ * fork of that main does not have, since those are what a squash would lose:
+ * not by what its branch is called, which is anybody's to choose.
+ *
+ * What waits is a commit status, since a job can only pass or fail. It has the
+ * job's name, and where a name is required GitHub asks both of it.
  */
 const upgradeJob = `
   upgrade:
     name: ${UPGRADE_CHECK}
-    # Always fails, on an upgrade \`pnpm dist upgrade\` opened, and is skipped on
-    # anything else. A squash would lose which releases this repository has, and
-    # the next upgrade would conflict with this one. Make it a required status
-    # check on main, and nothing but \`pnpm dist upgrade --merge\` merges one.
-    if: startsWith(github.head_ref, 'upgrade/')
+    # In a fork, an upgrade is a pull request that brings commits of what this
+    # was forked from. Squashed, git would no longer know that this repository
+    # has them, and the next upgrade would conflict with this one. So it waits,
+    # for as long as it is open: \`pnpm dist upgrade --merge\` merges it. Any other
+    # pull request passes. Make this a required status check on main, and there
+    # is no other way in.
+    if: github.event.repository.fork
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: write # for the one that waits
     steps:
-      - name: Say how it is merged
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # as far back as this and what it was forked from have in common
+          filter: blob:none
+
+      - name: See whether it is an upgrade
+        env:
+          GH_TOKEN: \${{ github.token }}
+          HEAD: \${{ github.event.pull_request.head.sha }}
         run: |
-          echo "::error title=Do not squash this::Once the other checks pass, merge it with: pnpm dist upgrade --merge"
-          exit 1
+          upstream=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.parent.full_name // empty')
+          if [ -n "$upstream" ] && git fetch --quiet --no-tags --filter=blob:none "https://github.com/$upstream.git" '+HEAD:refs/upstream/main' '+refs/tags/v*:refs/upstream/tags/v*'; then
+            all=$(git rev-list --count "$HEAD" "^origin/$GITHUB_BASE_REF")
+            own=$(git rev-list --count "$HEAD" "^origin/$GITHUB_BASE_REF" --not --glob='refs/upstream/*')
+            brings=$((all - own))
+          else
+            # A private one cannot be read from here. Then by what \`pnpm dist upgrade\` calls its branches.
+            echo "::warning::Could not read \${upstream:-what this was forked from}, so this goes by the name of the branch."
+            case "$GITHUB_HEAD_REF" in
+              upgrade/*) brings=1 ;;
+              *) brings=0 ;;
+            esac
+          fi
+          if [ "$brings" -eq 0 ]; then
+            echo "This brings nothing of what this was forked from, so it can be merged like any other."
+            exit 0
+          fi
+          echo "This is an upgrade. Once the other checks pass, merge it with: pnpm dist upgrade --merge"
+          if ! gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD" --silent -f state=pending -f context='${UPGRADE_CHECK}' -f description='Merge it with: pnpm dist upgrade --merge'; then
+            echo "::error title=Do not squash this::Once the other checks pass, merge it with: pnpm dist upgrade --merge"
+            exit 1
+          fi
 `
 
 /**

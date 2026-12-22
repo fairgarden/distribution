@@ -35,7 +35,7 @@ import {
 } from './env-vercel.ts'
 import { productionDeployment, redeploy } from './vercel.ts'
 import { writeRotationWorkflow } from './workflows.ts'
-import { toolRelease, writeDistributionChecks, writeDistributionWorkflow, writeWorkflows } from './workflows.ts'
+import { UPGRADE_CHECK, toolRelease, writeDistributionChecks, writeDistributionWorkflow, writeWorkflows } from './workflows.ts'
 import { writeOverrides } from './overrides.ts'
 import {
   checkReleasable,
@@ -1857,13 +1857,14 @@ const main = async (): Promise<number> => {
             `${left.map(({ name, url }) => `  “${name}”: ${url}`).join('\n')}\n\n`
         )
       }
-      const { repository, number, tag, base, branch, head, draft, past, deletes } = mergeUpgrade(root, { url: args.url, dryRun: true })
+      const { repository, number, tag, base, branch, head, draft, past, deletes, settles } = mergeUpgrade(root, { url: args.url, dryRun: true })
       const rulesets = `the ruleset${past.length > 1 ? 's' : ''} ${past.map((name) => `“${name}”`).join(', ')}`
       const steps = [
         ...(past.length > 0 ? [`let you, an admin, past ${rulesets}, for this one push`] : []),
         ...(draft ? [`mark #${number} ready, as it is a draft`] : []),
         `push ${head.slice(0, 7)} to ${base}, which merges #${number}${deletes ? `; GitHub then deletes ${branch}` : ''}`,
         ...(past.length > 0 ? [`put ${rulesets} back as ${past.length > 1 ? 'they were' : 'it was'}`] : []),
+        ...(settles ? [`have “${UPGRADE_CHECK}”, which waits for this, say that it is merged`] : []),
       ]
       process.stdout.write(
         `#${number} takes ${base} of ${repository} to ${tag}. Every check on it has passed, and ${base} can move forward to it.\n` +
@@ -1874,11 +1875,12 @@ const main = async (): Promise<number> => {
       return 0
     }
     if (args.merge) {
-      const { repository, number, tag, base, repaired } = mergeUpgrade(root, { url: args.url })
+      const { repository, number, tag, base, repaired, settles } = mergeUpgrade(root, { url: args.url })
       process.stdout.write(
         (repaired ? 'An earlier run was cut short: the settings it had changed are as they were.\n' : '') +
           `Merged #${number}: ${base} of ${repository} is on ${tag}.\n` +
-          'Its rules are as they were before.\n'
+          'Its rules are as they were before.\n' +
+          (settles === false ? `“${UPGRADE_CHECK}” could not be told, and still says on that commit that it waits. Nothing depends on it now.\n` : '')
       )
       return 0
     }
@@ -1911,7 +1913,8 @@ const main = async (): Promise<number> => {
           (lockfile ? ', the lockfile by running `pnpm install`' : '') +
           (readme ? `${lockfile ? ',' : ''} and the readme's tables with \`pnpm dist readme\`` : '') +
           `. Then \`git add\` them, \`git commit\`, and run this again: it goes on from there.\n` +
-          'Or `git merge --abort`, to leave it at what is merged.'
+          'Or `git merge --abort`, to leave it at what is merged.' +
+          (result.pullRequest ? `\n\nIts pull request is open, with nothing in it until then: ${result.pullRequest}` : '')
       )
       return 1
     }
