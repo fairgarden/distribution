@@ -32,6 +32,37 @@ is not taken to a prerelease unless `--to` names it.
 This is for a fork of the whole distribution. A fork of one *module* is kept
 current by [`bump`](/commands/bump#forks).
 
+## An organization that follows another
+
+A garden may [follow](/overview/policies#following-another-organization) its land
+trust, both of them forks of the same distribution. It builds the trust's policy
+with its own copy of that, which has to be able to read it. So the trust is
+upgraded first, and `upgrade` in the garden then takes its pin of the trust along:
+
+```
+fairgarden/core: v26.12.01-alpha.3 -> v26.12.01-alpha.4
+
+Merged on upgrade/v26.12.01-alpha.4. Pushed.
+
+Follows acme/trust on it too, whose policies are as they were.
+
+https://github.com/acme/garden/pull/12
+```
+
+The pin is a second commit in the same pull request.
+
+- **The trust is not on that release yet:** `upgrade` says so, and stops before it
+  does anything. `--to` with the release goes ahead all the same, and leaves the
+  pin. Once the trust has the release, running `upgrade` again adds the pin to the
+  same pull request.
+- **The trust has changed its policies besides:** the pin is left where it is, and
+  `upgrade` lists what changed. Those rules bind people in the garden, so they are
+  for a pull request of their own, after this one:
+  `git submodule update --init --remote parents/trust`.
+
+What the release itself changed in the trust's `policies/` does not count, as the
+garden gets that from the release as well.
+
 ## When something conflicts
 
 The newest release is merged at once. Where that conflicts and there are others
@@ -70,13 +101,15 @@ beside the one there is. So this moves main forward to it instead:
    of this repository's own, by whatever name, that has a release of upstream's
    which main does not, with every check passed, and that starts from where main
    is now.
-2. It lets whoever runs it past main's rulesets.
+2. It turns off the pull request's auto-merge, if somebody turned that on: it
+   would squash it. Then it lets whoever runs it past main's rulesets.
 3. It pushes the very commit that was checked to main, never by force. GitHub
    marks the pull request as merged.
 4. It puts the rulesets back as they were, whether or not the push went
    through. Cut short, the next run puts them back first.
 5. It has the check that [keeps the upgrade waiting](#keeping-one-from-being-squashed)
-   say that it is merged, with a link to the pull request.
+   say that it is merged, with a link to the pull request, on every commit of it
+   that was checked.
 
 Where main has moved on since, it merges nothing: run `pnpm dist upgrade` again,
 and it makes the branch again from there, with whatever else was committed on it,
@@ -114,6 +147,7 @@ on main. It is a job of the [verify workflow](/commands/workflows#what-it-writes
 that has every upgrade wait, for as long as it is open, and passes any other pull
 request. No check can tell how a pull request is about to be merged, so this one
 never lets an upgrade through by itself: `--merge` does, and turns it green.
+Auto-merge waits for it as well.
 
 It tells an upgrade by what it brings: commits of upstream's that main does not
 have, which is what a squash would lose. So it holds back one by any name, and

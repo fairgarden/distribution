@@ -2,6 +2,9 @@
 
 ## 0.1.0-alpha.15
 
+- `pnpm dist upgrade` takes along the pin of an organization the fork follows, in `distribution.follows`, in a commit of its own. It stops where that one is not on the release yet, so that it is upgraded first, and where its policies changed besides, it leaves the pin and lists what changed, for a pull request of its own ([#36](https://github.com/fairgarden/distribution/pull/36))
+- `pnpm dist upgrade --merge` has *Upgrade (do not squash)* say that it is merged on every commit that was checked, not only the last, and turns off a pull request's auto-merge before it lets anybody past the rules ([#36](https://github.com/fairgarden/distribution/pull/36))
+
 ## 0.1.0-alpha.14
 
 - `pnpm dist upgrade --merge --dry-run` merges nothing: it makes the checks `--merge` makes, and says what it would do. Before, it passed `--dry-run` over and merged ([#33](https://github.com/fairgarden/distribution/pull/33))
