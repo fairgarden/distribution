@@ -265,7 +265,7 @@ test('a fork publishes nothing, and runs only the checks on what is its own', ()
     assert.deepEqual(Object.keys(conditionsIn(body)), ['canary', 'release'])
   }
   assert.deepEqual(conditionsIn(distribution['.github/workflows/changelog.yml']), { changelog: FORK })
-  assert.deepEqual(conditionsIn(distribution['.github/workflows/verify.yml']), { verify: undefined, upgrade: "startsWith(github.head_ref, 'upgrade/')" })
+  assert.deepEqual(conditionsIn(distribution['.github/workflows/verify.yml']), { verify: undefined, upgrade: 'github.event.repository.fork' })
   assert.deepEqual(conditionsIn(distribution['.github/workflows/policies.yml']), { policies: undefined })
   // A module's own checks are for pull requests into it, and it has no policy of the organization's.
   const checks = checkWorkflows({ submodules: false })

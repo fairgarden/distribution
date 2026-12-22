@@ -24,6 +24,11 @@ if (command === 'refs/heads/main') {
   save()
   process.exit(0)
 }
+if (command?.startsWith('refs/heads/')) {
+  // Where every branch has to be signed.
+  if (state.refuseUnsigned && execFileSync('git', ['log', '-1', '--format=%s', args[1]], { encoding: 'utf8' }).includes('[skip ci]')) fail('GH013: Commits must have verified signatures.')
+  process.exit(0)
+}
 const option = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined)
 const answer = (value) => {
   save()
@@ -59,11 +64,18 @@ if (command === 'api') {
       if (state.slow) state.slow -= 1
       answer({ ...shown, current_user_can_bypass: state.ruleset.bypass_actors.some(({ actor_id: id }) => id === 77) ? 'always' : 'never' })
     }
+  } else if (/\/statuses\/\w+$/.test(path)) {
+    if (state.refuseStatus) fail('HTTP 403')
+    const fields = Object.fromEntries(args.flatMap((arg, at) => (args[at - 1] === '-f' ? [[arg.slice(0, arg.indexOf('=')), arg.slice(arg.indexOf('=') + 1)]] : [])))
+    state.statuses = { ...state.statuses, [path.split('/').at(-1)]: fields }
+    state.log.push(`status ${fields.state}`)
+    answer(args.includes('--silent') ? '' : fields)
   } else if (/\/rules\/branches\/main$/.test(path)) answer(state.ruleset.rules.map((rule) => ({ ...rule, ruleset_id: 9, ruleset_source_type: 'Repository' })))
   else {
     // Nothing here is to change anything else, so if it asks to, it shows.
     if (method !== 'GET') state.log.push(`${method} ${path}`)
-    answer({ permissions: { admin: state.admin }, delete_branch_on_merge: true })
+    if (option('--jq')?.startsWith('.parent.full_name')) answer(state.parent ?? '')
+    else answer({ permissions: { admin: state.admin }, delete_branch_on_merge: true })
   }
 } else if (command === 'pr') {
   const [verb, number] = args
@@ -72,7 +84,10 @@ if (command === 'api') {
   // One that main has the head of is merged, whoever put it there.
   else if (verb === 'list') answer(state.pulls.flatMap((each) => (merged(each) ? [] : [{ ...each, headRefOid: git('rev-parse', each.headRefName) }])))
   else if (verb === 'create') {
-    const next = { number: state.pulls.length + 12, url: `https://github.com/acme/org/pull/${state.pulls.length + 12}`, headRefName: option('--head'), isDraft: args.includes('--draft'), isCrossRepository: false, mergeable: 'MERGEABLE', statusCheckRollup: [], body: option('--body') }
+    // It has to have something to merge, though that may be empty.
+    if (state.refuseCreate) fail('HTTP 502')
+    if (git('rev-list', '--count', `main..${option('--head')}`) === '0') fail('No commits between main and it')
+    const next = { number: state.pulls.length + 12, url: `https://github.com/acme/org/pull/${state.pulls.length + 12}`, headRefName: option('--head'), isDraft: args.includes('--draft'), isCrossRepository: false, mergeable: 'MERGEABLE', statusCheckRollup: [], body: option('--body'), openedWith: git('log', '-1', '--format=%s', option('--head')) }
     state.pulls.push(next)
     answer(`${next.url}\n`)
   } else if (verb === 'ready') {

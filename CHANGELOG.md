@@ -4,6 +4,8 @@
 
 - `pnpm dist upgrade --merge --dry-run` merges nothing: it makes the checks `--merge` makes, and says what it would do. Before, it passed `--dry-run` over and merged ([#33](https://github.com/fairgarden/distribution/pull/33))
 - A command with no dry run refuses `--dry-run` and does nothing, where it passed it over and went ahead: `init`, `add-module`, `extract`, `fork`, `unfork`, `migrate` (`--status` looks without changing), `policy build`, `policy use` and `changelog hold`. `contribute`, `policy setup`, `release --check` and `env check --build` now keep to it ([#33](https://github.com/fairgarden/distribution/pull/33))
+- *Upgrade (do not squash)* waits on an upgrade instead of failing, and `pnpm dist upgrade --merge` turns it green once it has merged it, so main's history has no red check from it. It tells an upgrade by the commits it brings of what was forked, not by its branch being called `upgrade/…`, and so does `--merge`. An existing distribution gets it with `pnpm dist workflows --force` ([#34](https://github.com/fairgarden/distribution/pull/34))
+- `pnpm dist upgrade` puts the number of its pull request in the merge's title, so main's history links to it. The pull request is opened first, with an empty commit that the merge takes the place of, and there is still one commit to sign ([#34](https://github.com/fairgarden/distribution/pull/34))
 
 ## 0.1.0-alpha.13
 

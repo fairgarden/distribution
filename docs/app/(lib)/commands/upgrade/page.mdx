@@ -20,6 +20,11 @@ https://github.com/acme/org/pull/12
 Once its checks pass: pnpm dist upgrade --merge
 ```
 
+The merge is called “Merge v26.12.01-alpha.3 from fairgarden/core (#12)”, so
+that main's history links to the pull request. For there to be a number, the pull
+request is opened first, with an empty commit that no check runs on, and which
+the merge then takes the place of: there is one commit to sign.
+
 It takes releases, and never what upstream's main has done since the last one.
 On the newest already, it says so and does nothing. A fork on a stable release
 is not taken to a prerelease unless `--to` names it.
@@ -42,9 +47,11 @@ v26.11.02 conflicts in:
   pnpm-lock.yaml
 
 Settle them, the lockfile by running `pnpm install`. Then `git add` them, `git commit`, and run this again: it goes on from there.
+
+Its pull request is open, with nothing in it until then: https://github.com/acme/org/pull/12
 ```
 
-Running it again merges the rest, pushes, and opens the pull request.
+Running it again merges the rest, and pushes it to that pull request.
 `--dry-run` says beforehand whether the newest would conflict, and in which
 files.
 
@@ -60,13 +67,16 @@ a conflict. GitHub's own button would squash it, or put a merge commit of its ow
 beside the one there is. So this moves main forward to it instead:
 
 1. It finds the upgrade's pull request, and makes sure that it is one: a branch
-   of this repository's own that has upstream's release, with every check passed,
-   and that starts from where main is now.
+   of this repository's own, by whatever name, that has a release of upstream's
+   which main does not, with every check passed, and that starts from where main
+   is now.
 2. It lets whoever runs it past main's rulesets.
 3. It pushes the very commit that was checked to main, never by force. GitHub
    marks the pull request as merged.
 4. It puts the rulesets back as they were, whether or not the push went
    through. Cut short, the next run puts them back first.
+5. It has the check that [keeps the upgrade waiting](#keeping-one-from-being-squashed)
+   say that it is merged, with a link to the pull request.
 
 Where main has moved on since, it merges nothing: run `pnpm dist upgrade` again,
 and it makes the branch again from there, with whatever else was committed on it,
@@ -86,6 +96,7 @@ This would:
   - mark #12 ready, as it is a draft
   - push 1a2b3c4 to main, which merges #12; GitHub then deletes upgrade/v26.12.01-alpha.3
   - put the ruleset “Main” back as it was
+  - have “Upgrade (do not squash)”, which waits for this, say that it is merged
 
 Nothing changed. Drop --dry-run to do it.
 ```
@@ -100,9 +111,15 @@ included, until somebody marks it ready.
 
 To leave no way at all, make **Upgrade (do not squash)** a required status check
 on main. It is a job of the [verify workflow](/commands/workflows#what-it-writes)
-that fails on every upgrade, and is skipped, which counts as passed, on any
-other pull request. No check can tell how a pull request is about to be merged,
-so this one always says no, and `--merge` is the one that knows better.
+that has every upgrade wait, for as long as it is open, and passes any other pull
+request. No check can tell how a pull request is about to be merged, so this one
+never lets an upgrade through by itself: `--merge` does, and turns it green.
+
+It tells an upgrade by what it brings: commits of upstream's that main does not
+have, which is what a squash would lose. So it holds back one by any name, and
+what GitHub's **Sync fork** opens as well. Only where upstream is private, and
+cannot be read from the fork's workflows, does it go by the name of the branch,
+`upgrade/…`.
 
 ## Where it comes from
 
