@@ -1,5 +1,7 @@
 # Changelog
 
+## 0.1.0-alpha.15
+
 ## 0.1.0-alpha.14
 
 - `pnpm dist upgrade --merge --dry-run` merges nothing: it makes the checks `--merge` makes, and says what it would do. Before, it passed `--dry-run` over and merged ([#33](https://github.com/fairgarden/distribution/pull/33))
