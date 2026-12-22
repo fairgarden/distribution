@@ -323,7 +323,7 @@ test('turbo builds it once, before each service whose build uses it', () => {
   // The version names each revision, and the parent comes from the lockfile.
   assert.ok(build.inputs.includes('$TURBO_ROOT$/package.json'))
   assert.ok(build.inputs.includes('$TURBO_ROOT$/pnpm-lock.yaml'))
-  assert.deepEqual(build.env, ['FG_POLICY_PUBLIC', 'FG_POLICY_SIGNING_KEY'])
+  assert.deepEqual(build.env, ['FG_POLICY_SIGNING_KEY'])
   // Linted as the repository's Regal configuration says, so a change to it is a change to what lint finds.
   assert.deepEqual(tasks['@acme/core-policies#lint'].inputs, [...build.inputs, '$TURBO_ROOT$/.regal/**', '$TURBO_ROOT$/.markdownlint*'])
   // A fresh checkout builds the policy before serving anything that runs it.

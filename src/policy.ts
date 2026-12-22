@@ -569,7 +569,7 @@ export const turboTasks = (
   // Which repository is built, and so whether anybody can read it there, as well as which commit.
   const passThroughEnv = ['OPA', 'VERCEL_GIT_COMMIT_SHA', 'VERCEL_GIT_PROVIDER', 'VERCEL_GIT_REPO_OWNER', 'VERCEL_GIT_REPO_SLUG', 'GITHUB_SHA']
   const tasks: Record<string, TurboTask> = {
-    [`${name}#build`]: { dependsOn: ['^build'], inputs, outputs: ['dist/**'], env: ['FG_POLICY_PUBLIC', 'FG_POLICY_SIGNING_KEY'], passThroughEnv },
+    [`${name}#build`]: { dependsOn: ['^build'], inputs, outputs: ['dist/**'], env: ['FG_POLICY_SIGNING_KEY'], passThroughEnv },
     [`${name}#test`]: { dependsOn: ['^build'], inputs, passThroughEnv: ['OPA'] },
     // Linted with the repository's Regal configuration, and the rules beside it, and its markdownlint configuration.
     [`${name}#lint`]: { dependsOn: ['^build'], inputs: [...inputs, '$TURBO_ROOT$/.regal/**', '$TURBO_ROOT$/.markdownlint*'], passThroughEnv: ['OPA', 'REGAL'] },
