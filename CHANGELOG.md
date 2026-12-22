@@ -1,5 +1,7 @@
 # Changelog
 
+## 0.1.0-alpha.14
+
 ## 0.1.0-alpha.13
 
 - `pnpm dist upgrade --merge` moves main forward to the commit that was checked, so an upgrade adds no merge commit beside its own; before, a ruleset that allows squashes only refused it. Where main has moved on since, `pnpm dist upgrade` makes the pull request again from there ([#30](https://github.com/fairgarden/distribution/pull/30))
