@@ -3,7 +3,7 @@
 Offers the change on a module's branch upstream, as a pull request.
 
 ```bash
-pnpm dist contribute <name> [--base <branch>] [--no-push]
+pnpm dist contribute <name> [--base <branch>] [--dry-run]
 ```
 
 ```
@@ -40,4 +40,4 @@ from the commits; without it, or off GitHub, you get the link to open it by hand
 | Option | Meaning |
 | --- | --- |
 | `--base <branch>` | the branch it goes into; default, upstream's own |
-| `--no-push` | say what it would do, and do none of it |
+| `--dry-run`, `--no-push` | say what it would do, and do none of it |

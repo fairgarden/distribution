@@ -60,7 +60,11 @@ if (command === 'api') {
       answer({ ...shown, current_user_can_bypass: state.ruleset.bypass_actors.some(({ actor_id: id }) => id === 77) ? 'always' : 'never' })
     }
   } else if (/\/rules\/branches\/main$/.test(path)) answer(state.ruleset.rules.map((rule) => ({ ...rule, ruleset_id: 9, ruleset_source_type: 'Repository' })))
-  else answer({ permissions: { admin: state.admin } })
+  else {
+    // Nothing here is to change anything else, so if it asks to, it shows.
+    if (method !== 'GET') state.log.push(`${method} ${path}`)
+    answer({ permissions: { admin: state.admin }, delete_branch_on_merge: true })
+  }
 } else if (command === 'pr') {
   const [verb, number] = args
   const pull = state.pulls.find((each) => String(each.number) === number)

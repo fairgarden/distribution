@@ -2,6 +2,9 @@
 
 ## 0.1.0-alpha.14
 
+- `pnpm dist upgrade --merge --dry-run` merges nothing: it makes the checks `--merge` makes, and says what it would do. Before, it passed `--dry-run` over and merged ([#33](https://github.com/fairgarden/distribution/pull/33))
+- A command with no dry run refuses `--dry-run` and does nothing, where it passed it over and went ahead: `init`, `add-module`, `extract`, `fork`, `unfork`, `migrate` (`--status` looks without changing), `policy build`, `policy use` and `changelog hold`. `contribute`, `policy setup`, `release --check` and `env check --build` now keep to it ([#33](https://github.com/fairgarden/distribution/pull/33))
+
 ## 0.1.0-alpha.13
 
 - `pnpm dist upgrade --merge` moves main forward to the commit that was checked, so an upgrade adds no merge commit beside its own; before, a ruleset that allows squashes only refused it. Where main has moved on since, `pnpm dist upgrade` makes the pull request again from there ([#30](https://github.com/fairgarden/distribution/pull/30))

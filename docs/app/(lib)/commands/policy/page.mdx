@@ -9,7 +9,7 @@ pnpm dist policy build [--out FILE] [--minify] [--split]
 pnpm dist policy test
 pnpm dist policy lint
 pnpm dist policy use [--minify | --only NAMESPACE]
-pnpm dist policy setup [--check]
+pnpm dist policy setup [--check | --dry-run]
 ```
 
 Each
@@ -138,7 +138,7 @@ Markdown cannot break one. One the repository has is never changed.
 
 With `--check`, changes nothing and exits 1 when `turbo.json` is out of date,
 or there is no Regal or markdownlint configuration — for CI, and after adding
-a module.
+a module. With `--dry-run`, changes nothing and says what it would write.
 
 ## Exit codes
 

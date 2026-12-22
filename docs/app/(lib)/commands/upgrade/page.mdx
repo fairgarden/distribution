@@ -4,7 +4,7 @@ Brings a fork of a distribution to that distribution's newest release.
 
 ```bash
 pnpm dist upgrade [--to <release>] [--dry-run] [--no-push] [--direct]
-pnpm dist upgrade --merge
+pnpm dist upgrade --merge [--dry-run]
 ```
 
 An organization that forks a distribution keeps its own policy, brand and apps
@@ -75,6 +75,24 @@ for its checks to run on that.
 It takes an admin of the repository, signed in with `gh`. Rules an organization
 sets for all its repositories are not changed.
 
+With `--dry-run` it makes the same checks, says what it would do, and changes
+nothing:
+
+```
+#12 takes main of acme/org to v26.12.01-alpha.3. Every check on it has passed, and main can move forward to it.
+
+This would:
+  - let you, an admin, past the ruleset “Main”, for this one push
+  - mark #12 ready, as it is a draft
+  - push 1a2b3c4 to main, which merges #12; GitHub then deletes upgrade/v26.12.01-alpha.3
+  - put the ruleset “Main” back as it was
+
+Nothing changed. Drop --dry-run to do it.
+```
+
+Where an earlier run was cut short and left a ruleset open, it says which, and
+leaves that too.
+
 ## Keeping one from being squashed
 
 The pull request is opened as a draft, which GitHub merges for nobody, admins
@@ -98,7 +116,7 @@ names.
 | Option | Meaning |
 | --- | --- |
 | `--to <release>` | go to this release instead of the newest |
-| `--dry-run` | say what it would merge, and what would conflict |
+| `--dry-run` | say what it would merge, and what would conflict; with `--merge`, what that would do |
 | `--no-push` | merge on the branch here, and push nothing |
 | `--merge` | move main forward to the pull request it opened, once its checks pass |
 | `--direct` | merge onto main here and push it, with no pull request: for a repository whose rules let you |
