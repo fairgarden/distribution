@@ -5,6 +5,7 @@ import semver from 'semver'
 import { releaseNotesUrl } from './changelog.ts'
 import { githubRepo } from './forks.ts'
 import { describeRemote, toHttps } from './git-url.ts'
+import { POLICIES } from './policy.ts'
 import { UPSTREAM, isDistribution } from './submodules.ts'
 import { UPGRADE_CHECK } from './workflows.ts'
 
@@ -34,6 +35,13 @@ import { UPGRADE_CHECK } from './workflows.ts'
  * empty one, which nobody signs and no check runs on, and which the merge then
  * takes the place of. Signing the merge first and naming it afterwards would
  * have whoever runs this sign it twice.
+ *
+ * An organization that follows another builds that one's policy with its own
+ * copy of the distribution, which has to be able to read it. So the one that is
+ * followed takes a release first, and those that follow it move their pin of it
+ * along with their own upgrade: never to one that is ahead of them. Where its
+ * policies changed besides, those bind people here, and are not to arrive under
+ * the name of an upgrade: that is left for a pull request of its own.
  */
 
 interface Ran {
@@ -111,6 +119,90 @@ const releasesIn = (root: string): string[] =>
     .filter((tag) => tag && versionOf(tag))
     .sort((one, other) => semver.compare(versionOf(one)!, versionOf(other)!))
 
+/** An organization this one follows, that is a fork of the same distribution. */
+interface Followed {
+  name: string
+  /** Where it is pinned here. */
+  path: string
+  url: string
+  /** The newest release it has. */
+  on: string
+  /** What its main is at. */
+  main: string
+}
+
+/** What an upgrade does with the pin of an organization this one follows. */
+export interface Follows extends Followed {
+  /** It goes to what its main is at now. Otherwise it is left where it was. */
+  moves: boolean
+  /** What changed in its policies since the pin, beside what the release itself did. */
+  changed: string[]
+}
+
+/** The main of each organization this one follows. */
+const FOLLOWS = 'refs/fg-dist/follows'
+
+/** What `distribution.follows` names in a commit, which need not be the one checked out. */
+const followsIn = (root: string, ref: string): string[] => {
+  try {
+    const { distribution } = JSON.parse(run(root, ['show', `${ref}:package.json`])) as { distribution?: { follows?: unknown } }
+    return Array.isArray(distribution?.follows) ? distribution.follows.filter((each): each is string => typeof each === 'string').map((each) => path.normalize(each).replace(/\/$/, '')) : []
+  } catch {
+    return []
+  }
+}
+
+const pinIn = (root: string, ref: string, relativePath: string): string | undefined => /^160000 commit (\w+)/.exec(ran(root, ['ls-tree', ref, '--', relativePath]).out)?.[1]
+
+/** Where a submodule comes from, as `.gitmodules` has it in a commit, and which branch of it. */
+const sourceIn = (root: string, ref: string, relativePath: string): { url: string; branch?: string } | undefined => {
+  const read = (...args: string[]) => ran(root, ['config', '--blob', `${ref}:.gitmodules`, ...args]).out
+  const key = read('--get-regexp', String.raw`^submodule\..*\.path$`)
+    .split('\n')
+    .find((line) => line.endsWith(`.path ${relativePath}`))
+    ?.slice(0, -`.path ${relativePath}`.length)
+  const url = key && read('--get', `${key}.url`)
+  if (!url) return undefined
+  const branch = read('--get', `${key}.branch`)
+  return { url, ...(branch && branch !== '.' ? { branch } : {}) }
+}
+
+/** Those this follows that are forks of the same distribution, as they are now. Any other has nothing to do with its releases. */
+const followedFrom = (root: string, ref: string): Followed[] =>
+  followsIn(root, ref).flatMap((relativePath, index) => {
+    const source = sourceIn(root, ref, relativePath)
+    const pin = pinIn(root, ref, relativePath)
+    if (!source || !pin) return []
+    const { url, branch } = source
+    const at = `${FOLLOWS}/${index}`
+    fetchFrom(root, [toHttps(url), url], [`+${branch ? `refs/heads/${branch}` : 'HEAD'}:${at}`])
+    if (!ran(root, ['cat-file', '-e', `${pin}^{commit}`]).ok) fetchFrom(root, [toHttps(url), url], [pin])
+    const on = pendingReleases(root, at).current
+    return on ? [{ name: nameOf(url), path: relativePath, url, on, main: run(root, ['rev-parse', at]) }] : []
+  })
+
+/**
+ * What changed in the policies of one that is followed, and in what it follows
+ * itself, since what is pinned in `ref`. What the release changed there is not
+ * its doing: that comes here with the upgrade as well.
+ */
+const changedSince = (root: string, ref: string, { path: relativePath, main }: Followed, tag: string): string[] => {
+  const pin = pinIn(root, ref, relativePath)
+  if (!pin || pin === main) return []
+  // The pin with the release merged in, and nothing else. One line of what this says; the rest is of conflicts, which then show as changes.
+  const [tree] = ran(root, ['merge-tree', '--write-tree', '--name-only', '--no-messages', pin, `${RELEASES}/${tag}`]).out.split('\n')
+  const binds = [...new Set([POLICIES, ...followsIn(root, pin), ...followsIn(root, main)])]
+  return run(root, ['diff', '--name-only', '-z', tree || pin, main, '--', ...binds]).split('\0').filter(Boolean)
+}
+
+/** What an upgrade to `tag` does with each pin there is in `ref`. Not told of those that are where they should be. */
+const followsOf = (root: string, ref: string, followed: readonly Followed[], tag: string): Follows[] =>
+  followed.flatMap((each) => {
+    if (pinIn(root, ref, each.path) === each.main) return []
+    const changed = each.on === tag ? changedSince(root, ref, each, tag) : []
+    return [{ ...each, moves: each.on === tag && changed.length === 0, changed }]
+  })
+
 export interface Pending {
   /** The newest release the fork has already. */
   current: string | undefined
@@ -187,6 +279,8 @@ export interface Upgraded {
   pushed: boolean
   /** Its address. Where it stopped at a conflict, it is open with nothing in it yet. */
   pullRequest?: string
+  /** The organizations it follows whose pin here is moved along, or left behind. */
+  follows: Follows[]
 }
 
 /** The branch an upgrade is made on. */
@@ -196,7 +290,7 @@ const defaultBranchOf = (root: string): string =>
   ran(root, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']).out.replace(/^origin\//, '') || 'main'
 
 /** What the pull request says: which releases it brings, and how it has to be merged. */
-export const describeUpgrade = ({ upstream, from, releases }: Pick<Upgraded, 'upstream' | 'from' | 'releases'>): { title: string; body: string } => {
+export const describeUpgrade = ({ upstream, from, releases, follows = [] }: Pick<Upgraded, 'upstream' | 'from' | 'releases'> & Partial<Pick<Upgraded, 'follows'>>): { title: string; body: string } => {
   const name = nameOf(upstream)
   const list = releases.map((tag) => {
     const notes = releaseNotesUrl(upstream, tag)
@@ -206,6 +300,10 @@ export const describeUpgrade = ({ upstream, from, releases }: Pick<Upgraded, 'up
     title: `Upgrade to ${releases.at(-1)} of ${name}`,
     body:
       `Takes ${releases.length === 1 ? 'this release' : 'these releases'} of ${name}${from ? `, from ${from}` : ''}:\n\n${list.join('\n')}\n\n` +
+      follows
+        .filter(({ moves, changed }) => moves || changed.length > 0)
+        .map(({ name: other, moves }) => (moves ? `Follows ${other} on it too, whose policies are as they were.\n\n` : `${other} has changed its policies since it was last followed here. That goes in a pull request of its own, once this is merged.\n\n`))
+        .join('') +
       '**Merge this with `pnpm dist upgrade --merge`,** which moves main forward to it. Squashed, git no longer knows that this repository has the release, and the next upgrade conflicts with this one. It is a draft so that nobody does.\n',
   }
 }
@@ -219,7 +317,7 @@ const isPlaceholder = (root: string, ref: string, base: string): boolean =>
 
 const numberIn = (pullRequest: string | undefined): string | undefined => /\/pull\/(\d+)/.exec(pullRequest ?? '')?.[1]
 
-const openPullRequest = (root: string, own: string, { branch, base, ...what }: Pick<Upgraded, 'branch' | 'base' | 'upstream' | 'from' | 'releases'>): string | undefined => {
+const openPullRequest = (root: string, own: string, { branch, base, ...what }: Pick<Upgraded, 'branch' | 'base' | 'upstream' | 'from' | 'releases' | 'follows'>): string | undefined => {
   const { title, body } = describeUpgrade(what)
   const create = ['pr', 'create', '--repo', own, '--base', base, '--head', branch, '--title', title, '--body', body]
   // A draft, that nobody squashes it; but where a repository has none, a pull request.
@@ -252,17 +350,30 @@ export const upgrade = (root: string, { url, to, direct = false, push = true, dr
   // What the whole upgrade brings, whichever of them an earlier run merged.
   const releases = pendingReleases(root, `origin/${base}`, to).tags
   const branch = direct ? base : resuming ? on : branchFor(releases.at(-1) ?? '')
-  let result: Upgraded = { upstream, from, releases, merged: [], branch, base, pushed: false }
-  if (releases.length === 0) return { ...result, branch: base }
+  let result: Upgraded = { upstream, from, releases, merged: [], branch, base, pushed: false, follows: [] }
+  const target = releases.at(-1)
+  if (!target) return { ...result, branch: base }
+
+  // Whoever is followed goes first. Not asked again of one that is under way, nor where it is said which release to go to.
+  const followed = followedFrom(root, start)
+  const inOrder = () => {
+    const late = to ? [] : followed.filter(({ on: theirs }) => semver.compare(versionOf(theirs)!, versionOf(target)!) < 0)
+    if (late.length === 0) return
+    throw new Error(
+      `This follows ${late.map(({ name, on: theirs }) => `${name}, which is on ${theirs}`).join(', and ')}. Upgrade ${late.length > 1 ? 'those' : 'it'} to ${target} first, so that this can follow ${late.length > 1 ? 'them' : 'it'} there.\n` +
+        `To go ahead all the same, and leave what is pinned here as it is: pnpm dist upgrade --to ${target}`
+    )
+  }
 
   if (dryRun) {
     const files = (tag: string) => {
       const { ok, out } = ran(root, ['merge-tree', '--write-tree', '--name-only', '--no-messages', start, `${RELEASES}/${tag}`])
       return ok ? [] : out.split('\n').slice(1).filter(Boolean)
     }
+    if (!resuming) inOrder()
     const last = tags.at(-1)
     const found = last ? files(last) : []
-    return { ...result, merged: tags, ...(last && found.length > 0 ? { conflict: { tag: last, files: found } } : {}) }
+    return { ...result, follows: followsOf(root, start, followed, target), merged: tags, ...(last && found.length > 0 ? { conflict: { tag: last, files: found } } : {}) }
   }
 
   // One that is open already: left as it is, or made again where main has moved on since.
@@ -279,26 +390,42 @@ export const upgrade = (root: string, { url, to, direct = false, push = true, dr
     return found && found !== placeholder && beyond(root, found, `origin/${base}`) > 0 ? found : undefined
   }
   const [here, there] = [at(`refs/heads/${branch}`), at(theirBranch)]
+  result.follows = followsOf(root, start, followed, target)
   // Here on it, with nothing left to merge and nothing to push.
-  if (resuming && tags.length === 0 && pushed === run(root, ['rev-parse', 'HEAD'])) return { ...result, open: true }
+  if (resuming && tags.length === 0 && pushed === run(root, ['rev-parse', 'HEAD']) && !result.follows.some(({ moves }) => moves)) return { ...result, open: true }
   if (here && there && !has(root, here, there) && !has(root, there, here)) {
     throw new Error(`${branch} is one thing here and another on origin. Settle which it is first.`)
   }
   // Whichever has more of the two.
   const old = here && there ? (has(root, there, here) ? here : there) : (here ?? there)
-  if (old && has(root, `origin/${base}`, old)) return { ...result, open: true }
-  if (old) result = { ...result, again: true }
-  const theirs = old ? run(root, ['rev-list', '--first-parent', '--no-merges', '--reverse', old, `^origin/${base}`, `^${RELEASES}/${releases.at(-1)}`]).split('\n').filter(Boolean) : []
-  if (!direct && !resuming) run(root, ['switch', '--quiet', '--no-track', '-C', branch, `origin/${base}`])
-  /** Where it cannot be made again by itself, it is as it was. */
-  const asItWas = (why: string): never => {
+  if (!old && !resuming) inOrder()
+  // It has the release, and all that may be left is what it follows: that has taken the release since.
+  const done = old !== undefined && has(root, `origin/${base}`, old)
+  if (done) {
+    result.follows = followsOf(root, old, followed, target)
+    if (!result.follows.some(({ moves }) => moves)) return { ...result, open: true }
+  } else if (old) result = { ...result, again: true }
+  /** Those whose pin this sees to itself, so that what an earlier run made of it is not to be kept. */
+  const seenTo = new Set(followed.filter((each) => each.on === target && changedSince(root, start, each, target).length === 0).map(({ path: relativePath }) => relativePath))
+  const theirs = result.again
+    ? run(root, ['rev-list', '--first-parent', '--no-merges', '--reverse', old!, `^origin/${base}`, `^${RELEASES}/${target}`])
+        .split('\n')
+        .filter((commit) => commit && !run(root, ['diff-tree', '--no-commit-id', '--name-only', '-r', '-z', commit]).split('\0').filter(Boolean).every((file) => seenTo.has(file)))
+    : []
+  if (!direct && !resuming) run(root, ['switch', '--quiet', '--no-track', '-C', branch, done ? old : `origin/${base}`])
+  /** One that is made again, back to what it was. */
+  const putBack = () => {
     ran(root, ['merge', '--abort'])
     ran(root, ['cherry-pick', '--abort'])
     run(root, ['switch', '--quiet', '--no-track', '-C', branch, old!])
+  }
+  /** Where it cannot be made again by itself, it is as it was. */
+  const asItWas = (why: string): never => {
+    putBack()
     throw new Error(`${base} has moved on since ${branch} was made, and it could not be made again by itself: ${why} Merge origin/${base} into it, and push it.`)
   }
 
-  const last = tags.at(-1)
+  const last = done ? undefined : tags.at(-1)
   const own = push && !direct ? githubRepo(origin) : undefined
   /** What is on origin, to be written over and nothing else: a branch made again, or what only opened its pull request. */
   let over = there ?? placeholder
@@ -318,6 +445,7 @@ export const upgrade = (root: string, { url, to, direct = false, push = true, dr
     try {
       return merge(root, tag, upstream, numberIn(result.pullRequest))
     } catch (cause) {
+      if (result.again) putBack()
       if (!result.pullRequest || there) throw cause
       throw new Error(`${(cause as Error).message}\n\nIts pull request is open, with nothing in it yet: ${result.pullRequest}\nPut that right, and run this again.`, { cause })
     }
@@ -337,6 +465,20 @@ export const upgrade = (root: string, { url, to, direct = false, push = true, dr
   }
   // And what was done on it beside the merges, as putting right what a check found.
   for (const commit of theirs) if (!ran(root, ['cherry-pick', commit]).ok) asItWas(`${run(root, ['log', '-1', '--format=“%s”', commit])} conflicts.`)
+  // And what it follows, on the same release: a commit of its own, beside the upgrade's.
+  const moving = followsOf(root, 'HEAD', followed, target).filter(({ moves }) => moves)
+  if (moving.length > 0) {
+    const number = numberIn(result.pullRequest)
+    const paths = moving.map(({ path: relativePath }) => relativePath)
+    for (const { path: relativePath, main } of moving) run(root, ['update-index', '--cacheinfo', `160000,${main},${relativePath}`])
+    const { ok, out, err } = ran(root, ['commit', '--quiet', '-m', `Follow ${moving.map(({ name }) => name).join(' and ')} on ${target}${number ? ` (#${number})` : ''}`])
+    if (!ok) {
+      run(root, ['reset', '--quiet', '--', ...paths])
+      if (result.again) putBack()
+      throw new Error(`Could not commit that this follows ${moving.map(({ name }) => name).join(' and ')} on ${target}:\n${err || out}\n\nPut that right, and run this again: it goes on from there.`)
+    }
+  }
+  result.follows = [...moving, ...followsOf(root, 'HEAD', followed, target)]
   // The modules that are checked out, at what is pinned now.
   ran(root, ['submodule', 'update', '--quiet'])
 
@@ -522,6 +664,8 @@ export interface Merged {
   repaired: boolean
   /** Whether GitHub then deletes the branch, as the repository is set to. Asked on a dry run only. */
   deletes?: boolean
+  /** Auto-merge was on, and is turned off first. */
+  auto: boolean
   /** Whether the check that had it wait says that it is merged, or on a dry run would. Not there where none waits. */
   settles?: boolean
 }
@@ -546,8 +690,8 @@ export const mergeUpgrade = (root: string, { url, dryRun = false }: Pick<Upgrade
   if (before && !dryRun) close(root, before)
 
   const base = defaultBranchOf(root)
-  const fields = 'number,headRefName,headRefOid,isDraft,isCrossRepository,statusCheckRollup'
-  type Found = { number: number; headRefName: string; headRefOid: string; isDraft: boolean; isCrossRepository: boolean; statusCheckRollup: Check[] | null }
+  const fields = 'number,headRefName,headRefOid,isDraft,isCrossRepository,autoMergeRequest,statusCheckRollup'
+  type Found = { autoMergeRequest?: unknown; number: number; headRefName: string; headRefOid: string; isDraft: boolean; isCrossRepository: boolean; statusCheckRollup: Check[] | null }
   const open = asked<Found[]>(root, ['pr', 'list', '--repo', repository, '--base', base, '--state', 'open', '--limit', '100', '--json', fields]).filter(({ isCrossRepository: other }) => !other)
 
   // An upgrade by what it brings: a release of upstream's that is not on `base`.
@@ -578,10 +722,15 @@ export const mergeUpgrade = (root: string, { url, dryRun = false }: Pick<Upgrade
   if (!has(root, `origin/${base}`, head)) throw new Error(`${base} has moved on since #${number} was made. \`pnpm dist upgrade\` makes it again from there, and its checks run again. Nothing was merged.`)
 
   const opened = inTheWay(root, repository, base, dryRun ? before : undefined)
-  const merged: Merged = { repository, number, tag, base, branch, head, draft: found.isDraft, past: opened.rulesets.map(({ name }) => name), repaired: before !== undefined && !dryRun }
+  const merged: Merged = { repository, number, tag, base, branch, head, draft: found.isDraft, auto: Boolean(found.autoMergeRequest), past: opened.rulesets.map(({ name }) => name), repaired: before !== undefined && !dryRun }
   // One that failed instead, as those written before 0.1.0-alpha.14 do, cannot be told anything.
   const waits = (found.statusCheckRollup ?? []).some(({ context }) => context === UPGRADE_CHECK)
   if (dryRun) return { ...merged, ...(waits ? { settles: true } : {}), deletes: asked<{ delete_branch_on_merge?: boolean }>(root, ['api', `repos/${repository}`]).delete_branch_on_merge === true }
+
+  // It waits for every rule. But whoever turned it on may be let past them all in a moment, and it squashes.
+  if (merged.auto) ask(root, ['pr', 'merge', String(number), '--repo', repository, '--disable-auto'])
+  // What `base` gets of this repository's own: the upgrade, and what was committed on it since. Each push of them was checked.
+  const commits = run(root, ['rev-list', head, `^origin/${base}`, `^${RELEASES}/${tag}`]).split('\n').filter(Boolean)
 
   // Whatever interrupts it, what was changed is put back first.
   const hold = () => {}
@@ -618,7 +767,9 @@ export const mergeUpgrade = (root: string, { url, dryRun = false }: Pick<Upgrade
   fetchFrom(root, [toHttps(origin), origin], [`+refs/heads/${base}:refs/remotes/origin/${base}`])
   if (!has(root, head, `origin/${base}`)) throw new Error(`${base} is not at #${number}, though the push went through. Look at ${repository} before running this again.`)
   if (!waits) return merged
-  // The commit is on `base` for good, and would say there that it waits.
+  // They are on `base` for good, and would say there that they wait: the one that was checked last, and any that was before it.
+  const waiting = commits.filter((commit) => commit === head || gh(root, ['api', `repos/${repository}/commits/${commit}/status`, '--jq', `[.statuses[] | select(.context == "${UPGRADE_CHECK}") | .state][0] // empty`]) === 'pending')
   const says = ['state=success', `context=${UPGRADE_CHECK}`, `description=Merged #${number}, as it was checked`, `target_url=https://github.com/${repository}/pull/${number}`]
-  return { ...merged, settles: gh(root, ['api', '-X', 'POST', `repos/${repository}/statuses/${head}`, ...says.flatMap((field) => ['-f', field])]) !== undefined }
+  const said = waiting.map((commit) => gh(root, ['api', '-X', 'POST', `repos/${repository}/statuses/${commit}`, ...says.flatMap((field) => ['-f', field])]) !== undefined)
+  return { ...merged, settles: said.every(Boolean) }
 }

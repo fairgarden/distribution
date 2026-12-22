@@ -70,6 +70,10 @@ if (command === 'api') {
     state.statuses = { ...state.statuses, [path.split('/').at(-1)]: fields }
     state.log.push(`status ${fields.state}`)
     answer(args.includes('--silent') ? '' : fields)
+  } else if (/\/commits\/\w+\/status$/.test(path)) {
+    // What the --jq that is asked for makes of it.
+    const status = state.statuses?.[path.split('/').at(-2)]
+    answer(status && args.at(-1).includes(status.context) ? status.state : '')
   } else if (/\/rules\/branches\/main$/.test(path)) answer(state.ruleset.rules.map((rule) => ({ ...rule, ruleset_id: 9, ruleset_source_type: 'Repository' })))
   else {
     // Nothing here is to change anything else, so if it asks to, it shows.
@@ -83,7 +87,14 @@ if (command === 'api') {
   if (verb === 'list' && args.includes('--head')) answer(state.pulls.find(({ headRefName }) => headRefName === option('--head'))?.url ?? '')
   // One that main has the head of is merged, whoever put it there.
   else if (verb === 'list') answer(state.pulls.flatMap((each) => (merged(each) ? [] : [{ ...each, headRefOid: git('rev-parse', each.headRefName) }])))
-  else if (verb === 'create') {
+  else if (verb === 'merge') {
+    // Only this of it: nothing here merges one by that.
+    if (!args.includes('--disable-auto')) fail('Not this way')
+    if (state.refuseAuto) fail('HTTP 502')
+    pull.autoMergeRequest = null
+    state.log.push('auto-merge off')
+    answer('')
+  } else if (verb === 'create') {
     // It has to have something to merge, though that may be empty.
     if (state.refuseCreate) fail('HTTP 502')
     if (git('rev-list', '--count', `main..${option('--head')}`) === '0') fail('No commits between main and it')

@@ -1857,9 +1857,10 @@ const main = async (): Promise<number> => {
             `${left.map(({ name, url }) => `  “${name}”: ${url}`).join('\n')}\n\n`
         )
       }
-      const { repository, number, tag, base, branch, head, draft, past, deletes, settles } = mergeUpgrade(root, { url: args.url, dryRun: true })
+      const { repository, number, tag, base, branch, head, draft, auto, past, deletes, settles } = mergeUpgrade(root, { url: args.url, dryRun: true })
       const rulesets = `the ruleset${past.length > 1 ? 's' : ''} ${past.map((name) => `“${name}”`).join(', ')}`
       const steps = [
+        ...(auto ? [`turn off the auto-merge of #${number}, which would squash it`] : []),
         ...(past.length > 0 ? [`let you, an admin, past ${rulesets}, for this one push`] : []),
         ...(draft ? [`mark #${number} ready, as it is a draft`] : []),
         `push ${head.slice(0, 7)} to ${base}, which merges #${number}${deletes ? `; GitHub then deletes ${branch}` : ''}`,
@@ -1888,6 +1889,16 @@ const main = async (): Promise<number> => {
     const { from, releases, merged, conflict, branch, base } = result
     const name = nameOf(result.upstream)
     const say = (text: string) => process.stdout.write(`${text}\n`)
+    /** What becomes of the pins of those it follows. */
+    const sayFollows = (would = '') => {
+      const moved = result.follows.filter(({ moves }) => moves).map((each) => each.name)
+      if (moved.length > 0) say(`\n${would ? 'It would follow' : 'Follows'} ${moved.join(' and ')} on it too, whose policies are as they were.`)
+      for (const { name: other, path: at, on, moves, changed } of result.follows) {
+        if (moves) continue
+        if (changed.length === 0) say(`\n${other} is on ${on}, so ${at} is left where it is.`)
+        else say(`\n${other} has changed its policies since this last followed it:\n${changed.map((file) => `  ${file}`).join('\n')}\n${at} is left where it is. Once this is merged, follow them in a pull request of its own:\n  git submodule update --init --remote ${at}`)
+      }
+    }
     if (releases.length === 0) {
       say(`${from ?? 'This'} is ${args.to ? 'at that release, or past it' : `the newest release of ${name}`}: nothing to do.`)
       return 0
@@ -1895,11 +1906,13 @@ const main = async (): Promise<number> => {
     say(`${name}: ${from ?? 'no release'} -> ${releases.join(', ')}`)
     if (result.open) {
       say(`\n${branch} has it, and is up to date with ${base}. Once its checks pass: pnpm dist upgrade --merge`)
+      sayFollows()
       return 0
     }
     if (args.dryRun) {
       say(conflict ? `\n${conflict.tag} would conflict in:\n${conflict.files.map((file) => `  ${file}`).join('\n')}` : '\nIt would merge cleanly.')
       if (conflict && releases.length > 1) say('\nEach release would then be merged in turn, up to the first that conflicts.')
+      sayFollows('would')
       say('\nNothing written. Drop --dry-run to do it.')
       return 0
     }
@@ -1919,7 +1932,8 @@ const main = async (): Promise<number> => {
       return 1
     }
     if (result.again) say(`\n${base} has moved on: made ${branch} again from there.`)
-    say(`\nMerged${merged.length > 1 ? ' each in turn' : ''} on ${branch}.${result.pushed ? ' Pushed.' : ' Left local.'}`)
+    say(`\n${merged.length > 0 || !result.follows.some(({ moves }) => moves) ? `Merged${merged.length > 1 ? ' each in turn' : ''}` : 'It was merged already,'} on ${branch}.${result.pushed ? ' Pushed.' : ' Left local.'}`)
+    sayFollows()
     if (args.direct || !result.pushed) return 0
     say(result.pullRequest ? `\n${result.pullRequest}` : `\nOpen a pull request for ${branch}, into ${base}.`)
     say('\nOnce its checks pass: pnpm dist upgrade --merge')

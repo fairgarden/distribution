@@ -657,6 +657,188 @@ test('an upgrade is told by what it brings, whatever its branch is called', (t) 
   assert.throws(() => mergeUpgrade(among.fork, { dryRun: true }), /more than one upgrade open[^]*#12 {2}on-top\n {2}#13 {2}on-top/)
 })
 
+test('every commit main gets says that it is merged, and not only the last', (t) => {
+  let first
+  const made = opened(t, (state, { fork, origin }) => {
+    const branch = state.pulls[0].headRefName
+    first = git(fork, 'rev-parse', branch)
+    commit(fork, { more: 'yes\n' }, 'And this, on top of it')
+    git(fork, 'push', '-q', 'origin', branch)
+    // The upgrade was checked before that was there, and a commit of upstream's by nobody here.
+    state.statuses = { [first]: { state: 'pending', context: UPGRADE_CHECK }, [git(origin, 'rev-parse', `${first}^2`)]: { state: 'pending', context: UPGRADE_CHECK } }
+  })
+  assert.equal(mergeUpgrade(made.fork).settles, true)
+  const { statuses } = made.github()
+  assert.deepEqual([statuses[first].state, statuses[git(made.origin, 'rev-parse', 'main')].state], ['success', 'success'])
+  assert.equal(statuses[git(made.origin, 'rev-parse', `${first}^2`)].state, 'pending')
+  assert.equal(made.github().log.filter((line) => line === 'status success').length, 2)
+})
+
+test('auto-merge is turned off before anybody is let past the rules', (t) => {
+  const on = (state) => { state.pulls[0].autoMergeRequest = { mergeMethod: 'SQUASH' } }
+  const made = opened(t, on)
+  const before = everything(made)
+  assert.match(rehearse(made.fork).stdout, /This would:\n {2}- turn off the auto-merge of #12, which would squash it\n {2}- let you/)
+  assert.deepEqual(everything(made), before)
+  mergeUpgrade(made.fork)
+  assert.deepEqual(made.github().log, ['auto-merge off', 'bypass ["User 77 always"]', 'ready', 'pushed', 'bypass []', 'status success'])
+
+  // Where it cannot be, nobody is.
+  const stuck = opened(t, (state) => { on(state); state.refuseAuto = true })
+  assert.throws(() => mergeUpgrade(stuck.fork))
+  stuck.untouched()
+})
+
+/*
+ * What it follows: another fork of the same distribution, whose policy it
+ * builds on.
+ */
+
+/** The land trust, with rules of its own, pinned in the fork as what it follows; and what the trust does from then on. */
+const following = ({ base, core, fork, own }, files = {}) => {
+  const trust = path.join(base, 'trust')
+  git(base, 'clone', '-q', core, trust)
+  git(trust, 'switch', '-q', '-C', 'main', 'v26.09.01-alpha.0')
+  commit(trust, { 'policies/rules.md': 'Be kind.\n', ...files }, 'Our rules')
+  const pin = git(trust, 'rev-parse', 'HEAD')
+  mkdirSync(path.join(fork, 'parents/trust'), { recursive: true })
+  git(fork, 'update-index', '--add', '--cacheinfo', `160000,${pin},parents/trust`)
+  own({
+    '.gitmodules': `${GITMODULES}[submodule "parents/trust"]\n\tpath = parents/trust\n\turl = ${trust}\n`,
+    'package.json': '{"name":"@acme/core","distribution":{"follows":["parents/trust"]}}',
+  }, 'Follow the trust')
+  return {
+    trust,
+    pin,
+    takes: (tag) => { git(trust, 'fetch', '-q', '--tags', 'origin'); git(trust, 'merge', '-q', '--no-ff', '-m', `Merge ${tag}`, tag); return git(trust, 'rev-parse', 'HEAD') },
+    pinned: (cwd, ref) => git(cwd, 'rev-parse', `${ref}:parents/trust`),
+  }
+}
+const [FIRST, NEXT] = ['v26.09.01-alpha.0', 'v26.09.01-alpha.1']
+
+test('the pin of what it follows goes along, in a commit of its own', (t) => {
+  let trust
+  const made = opened(t, undefined, { open: false, before: (repositories) => { trust = following(repositories) } })
+  const { origin, fork, github } = made
+  const main = trust.takes(NEXT)
+  const result = upgrade(fork)
+  assert.deepEqual(result.follows.map(({ path: at, on, moves, main: to, changed }) => [at, on, moves, to, changed]), [['parents/trust', NEXT, true, main, []]])
+  const [merge, follow, ...rest] = messages(origin, `main..${result.branch}`)
+  assert.match(merge, /^Merge v26\.09\.01-alpha\.1 from .+ \(#12\)$/)
+  assert.match(follow, /^Follow .*trust on v26\.09\.01-alpha\.1 \(#12\)$/)
+  assert.deepEqual(rest, [])
+  assert.deepEqual([trust.pinned(origin, result.branch), trust.pinned(origin, `${result.branch}^`)], [main, trust.pin])
+  assert.equal(git(origin, 'diff', '--name-only', `${result.branch}^`, result.branch), 'parents/trust')
+  assert.match(github().pulls[0].body, /Follows .*trust on it too/)
+  assert.equal(git(fork, 'status', '--porcelain', '--ignore-submodules=all'), '')
+  // There is nothing more to do, until there is.
+  assert.equal(upgrade(fork).open, true)
+  git(fork, 'switch', '-q', 'main')
+  assert.deepEqual([upgrade(fork).open, git(fork, 'branch', '--show-current')], [true, 'main'])
+})
+
+test('it does not go ahead of what it follows, unless it is told where to', (t) => {
+  let trust
+  const made = opened(t, undefined, { open: false, before: (repositories) => { trust = following(repositories) } })
+  const { origin, fork, github } = made
+  commit(trust.trust, { 'apps/page.txt': 'Hello\n' }, 'Our site')
+  const before = everything(made)
+  for (const dryRun of [true, false]) {
+    assert.throws(() => upgrade(fork, { dryRun }), /This follows .*trust, which is on v26\.09\.01-alpha\.0\. Upgrade it to v26\.09\.01-alpha\.1 first[^]*pnpm dist upgrade --to v26\.09\.01-alpha\.1$/)
+    assert.deepEqual(everything(made), before)
+  }
+  const ahead = upgrade(fork, { to: NEXT })
+  assert.equal(ahead.pushed, true)
+  assert.deepEqual(ahead.follows.map(({ on, moves }) => [on, moves]), [[FIRST, false]])
+  assert.equal(trust.pinned(origin, ahead.branch), trust.pin)
+
+  // Once that has it, its pin goes in the same pull request: from the branch, or from anywhere.
+  const main = trust.takes(NEXT)
+  git(fork, 'switch', '-q', 'main')
+  const rest = upgrade(fork)
+  assert.deepEqual([rest.open, rest.again, rest.merged, rest.pushed, rest.pullRequest], [undefined, undefined, [], true, 'https://github.com/acme/org/pull/12'])
+  assert.deepEqual([trust.pinned(origin, rest.branch), messages(origin, `main..${rest.branch}`).length, github().pulls.length], [main, 2, 1])
+})
+
+test('what changed in its policies is not brought in under the name of an upgrade', () => {
+  const made = setup()
+  const { base, fork, origin, release } = made
+  const law = path.join(base, 'law')
+  git(base, 'init', '-q', '-b', 'main', law)
+  commit(law, { 'policies/law.md': 'One.\n' }, 'The law')
+  const trust = following(made, { 'package.json': '{"name":"@acme/core","distribution":{"follows":["parents/law"]}}' })
+  // What the release changes there is the release's.
+  release(NEXT, { version: '2\n', 'policies/readme.md': 'As the distribution has it\n' })
+  trust.takes(NEXT)
+  assert.deepEqual(upgrade(fork, { dryRun: true }).follows.map(({ moves, changed }) => [moves, changed]), [[true, []]])
+  // Nor is anything but its rules of any account here.
+  commit(trust.trust, { 'apps/page.txt': 'Hello\n' }, 'Our site')
+  assert.equal(upgrade(fork, { dryRun: true }).follows[0].moves, true)
+
+  commit(trust.trust, { 'policies/rules.md': 'Be kind, and on time.\n' }, 'On time')
+  mkdirSync(path.join(trust.trust, 'parents/law'), { recursive: true })
+  git(trust.trust, 'update-index', '--add', '--cacheinfo', `160000,${git(law, 'rev-parse', 'HEAD')},parents/law`)
+  git(trust.trust, 'commit', '-qm', 'Follow the law')
+  const { status, stdout } = spawnSync('node', [fileURLToPath(new URL('../dist/cli.js', import.meta.url)), 'upgrade'], { cwd: fork, encoding: 'utf8' })
+  assert.equal(status, 0)
+  assert.match(stdout, /trust has changed its policies since this last followed it:\n {2}parents\/law\n {2}policies\/rules\.md\nparents\/trust is left where it is\.[^]*\n {2}git submodule update --init --remote parents\/trust\n/)
+  assert.equal(trust.pinned(origin, `upgrade/${NEXT}`), trust.pin)
+  assert.equal(messages(origin, `main..upgrade/${NEXT}`).length, 1)
+})
+
+test('one that is no fork of the distribution has nothing to do with its releases', () => {
+  const made = setup()
+  const { base, fork, origin, own, release } = made
+  const law = path.join(base, 'law')
+  git(base, 'init', '-q', '-b', 'main', law)
+  commit(law, { 'policies/law.md': 'One.\n' }, 'The law')
+  const pin = git(law, 'rev-parse', 'HEAD')
+  commit(law, { 'policies/law.md': 'Two.\n' }, 'Amended')
+  mkdirSync(path.join(fork, 'parents/law'), { recursive: true })
+  git(fork, 'update-index', '--add', '--cacheinfo', `160000,${pin},parents/law`)
+  own({ '.gitmodules': `${GITMODULES}[submodule "law"]\n\tpath = parents/law\n\turl = ${law}\n`, 'package.json': '{"name":"@acme/core","distribution":{"follows":["parents/law/"]}}' })
+  release(NEXT, { version: '2\n' })
+  const result = upgrade(fork)
+  assert.deepEqual([result.pushed, result.follows], [true, []])
+  assert.equal(git(origin, 'rev-parse', `${result.branch}:parents/law`), pin)
+})
+
+test('made again from where main is now, it follows what is there now, and keeps the rest', (t) => {
+  let trust
+  const made = opened(t, undefined, { open: false, before: (repositories) => { trust = following(repositories) } })
+  const { base, origin, fork } = made
+  trust.takes(NEXT)
+  const { branch } = upgrade(fork)
+  commit(fork, { fixed: 'yes\n' }, 'Put right')
+  git(fork, 'push', '-q', 'origin', branch)
+  others(base, origin, { more: 'ours\n' })
+  commit(trust.trust, { 'apps/page.txt': 'Hello\n' }, 'Our site')
+  const again = upgrade(fork)
+  assert.equal(again.again, true)
+  assert.equal(trust.pinned(origin, branch), git(trust.trust, 'rev-parse', 'HEAD'))
+  assert.deepEqual(messages(origin, `main..${branch}`).map((message) => message.split(' ')[0]), ['Merge', 'Put', 'Follow'])
+  git(origin, 'merge-base', '--is-ancestor', 'main', branch)
+})
+
+test('stopped at signing that it follows, it goes on from there', (t) => {
+  let trust
+  const made = opened(t, undefined, { open: false, before: (repositories) => { trust = following(repositories) } })
+  const { base, origin, fork, github } = made
+  const main = trust.takes(NEXT)
+  // The first is signed, and the second is not.
+  const program = path.join(base, 'gpg')
+  const count = path.join(base, 'signed')
+  writeFileSync(program, `#!/bin/sh\ncat > /dev/null\n[ "$(wc -l < '${count}' 2> /dev/null || echo 0)" -eq 1 ] && { echo again >> '${count}'; exit 1; }\necho one >> '${count}'\nprintf -- '-----BEGIN PGP SIGNATURE-----\\n\\nx\\n-----END PGP SIGNATURE-----\\n'\nprintf '\\n[GNUPG:] SIG_CREATED \\n' >&2\n`)
+  chmodSync(program, 0o755)
+  git(fork, 'config', 'gpg.program', program)
+  signs(t)
+  assert.throws(() => upgrade(fork), /Could not commit that this follows .*trust on v26\.09\.01-alpha\.1:[^]*run this again/)
+  assert.equal(git(fork, 'status', '--porcelain', '--ignore-submodules=all'), '')
+  const result = upgrade(fork)
+  assert.deepEqual([result.pushed, result.merged, trust.pinned(origin, result.branch), github().pulls.length], [true, [], main, 1])
+  assert.deepEqual(messages(origin, `main..${result.branch}`).map((message) => message.split(' ')[0]), ['Merge', 'Follow'])
+})
+
 /*
  * The check itself: the script of the job, as a runner runs it.
  */
