@@ -5,10 +5,10 @@ on the published policy of any distribution this one extends, and on the
 policy of each repository it follows, named in `distribution.follows`.
 
 ```bash
-pnpm dist policy build [--out FILE]
+pnpm dist policy build [--out FILE] [--minify] [--split]
 pnpm dist policy test
 pnpm dist policy lint
-pnpm dist policy use
+pnpm dist policy use [--minify | --only NAMESPACE]
 pnpm dist policy setup [--check]
 ```
 
@@ -25,6 +25,20 @@ Compiling is `@fairgarden/policy`'s: these find the layers and run the
 Builds the policy into `policies/dist/policies.tar.gz`, or `FILE`, named after
 the distribution's version and a digest of what is in it. `policies/`'s own
 `build` script, so turbo runs it once.
+
+With `--minify` or `--split`, writes smaller bundles beside it, for services to
+run: `policies.min.tar.br`, the whole policy without what is only for people to
+read, and `policies.split/<namespace>.tar.br`, one namespace's decisions, as
+`membership.fairgarden.org` or `fairgarden.members`. Give them to `policies/`'s
+`build` script, so that turbo builds them once too:
+
+```json
+{ "build": "fg-dist policy build --minify --split" }
+```
+
+A build that does not ask for one takes away what an earlier build left of it,
+so that no smaller bundle has rules since changed. They need
+`@fairgarden/policy` 0.1.0-alpha.5 or later, whose docs say what is in each.
 
 ## `test`
 
@@ -52,6 +66,23 @@ anything other than the rules as they are now — a digest of every rule,
 setting and manifest is kept beside the bundle, so a rule deleted counts as
 much as one changed. Outside a distribution it removes any copy left from
 before, and says the service's built-in rules decide.
+
+A service can run a smaller bundle. In its own `build` script, instead of
+`fg-dist policy use`:
+
+| | Runs |
+| --- | --- |
+| `fg-dist policy use --minify` | the whole policy, minified |
+| `fg-dist policy use --only fairgarden.members` | that namespace's decisions alone |
+
+That goes beside the whole one, at `.policy/policies.min.tar.br`, and is what
+decides. The whole one stays, to show members the policy, and to share with
+anybody who wants to run it in an opa of their own. If the policy was built
+without the one asked for, `use` builds it again, and says so.
+
+A service given one namespace refuses every other decision, so a monolith, which
+runs several services in one, uses `--minify`. A namespace the policy has no
+decisions in fails, with the names of those it has.
 
 ## `setup`
 
@@ -114,4 +145,4 @@ a module.
 | | |
 | --- | --- |
 | `0` | done; or `use` outside a distribution |
-| `1` | no policy here (`build`, `test`, `lint`, `setup`), `turbo.json` out of date or no Regal or markdownlint configuration (`setup --check`), or the build, tests or lint failed |
+| `1` | no policy here (`build`, `test`, `lint`, `setup`), `turbo.json` out of date or no Regal or markdownlint configuration (`setup --check`), the build, tests or lint failed, or the policy has no such namespace (`use --only`) |

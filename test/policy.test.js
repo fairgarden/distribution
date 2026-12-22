@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { test } from 'node:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { findPolicy, inputsDigest, MARKDOWNLINT_CONFIG_TEXT, REGAL_CONFIG_TEXT, setupMarkdownlint, setupRegal, setupRegalRules, setupTurbo, turboTasks, usePolicy } from '../dist/policy.js'
+import { buildPolicy, findPolicy, inputsDigest, MARKDOWNLINT_CONFIG_TEXT, REGAL_CONFIG_TEXT, setupMarkdownlint, setupRegal, setupRegalRules, setupTurbo, turboTasks, usePolicy } from '../dist/policy.js'
 
 const write = (root, files) => {
   for (const [name, content] of Object.entries(files)) {
@@ -41,8 +42,14 @@ const distribution = () => {
       import path from 'node:path'
       const args = process.argv.slice(2)
       const out = args[args.indexOf('--out') + 1]
-      mkdirSync(path.dirname(out), { recursive: true })
-      writeFileSync(out, JSON.stringify({ cwd: process.cwd(), args }))
+      const beside = out.slice(0, -'.tar.gz'.length)
+      const write = (file, bundle) => {
+        mkdirSync(path.dirname(file), { recursive: true })
+        writeFileSync(file, JSON.stringify({ bundle, cwd: process.cwd(), args }))
+      }
+      write(out, 'whole')
+      if (args.includes('--minify')) write(beside + '.min.tar.br', 'minified')
+      if (args.includes('--split')) for (const name of ['fairgarden.id', 'membership.fairgarden.org']) write(beside + '.split/' + name + '.tar.br', name)
     `,
   })
   return root
@@ -137,6 +144,127 @@ test('a service takes a copy to run, built when there is none or it is out of da
   assert.notEqual(used(), 'built by turbo')
 })
 
+/** What a service runs, and what is built: which bundle each is, and what was asked of the build that wrote it. */
+const bundleAt = (file) => (existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : undefined)
+const shows = (root, app = 'id') => bundleAt(path.join(root, 'apps', app, '.policy/policies.tar.gz'))
+// As the service finds it: a smaller one beside the whole one, or else that.
+const runs = (root, app = 'id') => bundleAt(path.join(root, 'apps', app, '.policy/policies.min.tar.br')) ?? shows(root, app)
+const at = (root, name) => path.join(root, 'policies/dist', name)
+const change = (root, text) => writeFileSync(path.join(root, 'policies/acme/id.rego'), `package fairgarden.id\n# ${text}`)
+
+test('a service can run it minified, or one namespace of it, with the whole beside it to show', () => {
+  const root = distribution()
+  const policy = findPolicy(root)
+  assert.equal(buildPolicy(policy, root, policy.built, { minify: true, split: true }), 0)
+  assert.deepEqual(bundleAt(policy.built).args.slice(-2), ['--minify', '--split'])
+  // As turbo's build left them: taken as they are, none built again.
+  for (const name of ['policies.tar.gz', 'policies.min.tar.br', 'policies.split/fairgarden.id.tar.br']) {
+    writeFileSync(at(root, name), JSON.stringify({ ...bundleAt(at(root, name)), by: 'turbo' }))
+  }
+  const project = path.join(root, 'apps/id')
+  for (const [use, bundle, file] of [
+    [{}, 'whole', 'policies.tar.gz'],
+    [{ minify: true }, 'minified', 'policies.min.tar.br'],
+    [{ only: 'fairgarden.id' }, 'fairgarden.id', 'policies.split/fairgarden.id.tar.br'],
+    // One namespace's is minified already.
+    [{ only: 'fairgarden.id', minify: true }, 'fairgarden.id', 'policies.split/fairgarden.id.tar.br'],
+    // Told to run the whole one again, it has no smaller one left to run.
+    [{}, 'whole', 'policies.tar.gz'],
+  ]) {
+    assert.equal(usePolicy(project, use).bundle, at(root, file))
+    assert.partialDeepStrictEqual(runs(root), { bundle, by: 'turbo' })
+    assert.partialDeepStrictEqual(shows(root), { bundle: 'whole', by: 'turbo' })
+  }
+})
+
+test('a smaller bundle is never one of rules since changed', () => {
+  const root = distribution()
+  const policy = findPolicy(root)
+  buildPolicy(policy, root, policy.built, { minify: true, split: true })
+  const before = findPolicy(root)
+
+  // Changed, and built again without them, as by a build script that does not ask: what is left of them goes.
+  change(root, 'changed')
+  assert.equal(buildPolicy(before, root), 0)
+  assert.equal(existsSync(at(root, 'policies.min.tar.br')), false)
+  assert.equal(existsSync(at(root, 'policies.split')), false)
+
+  // Built where they are wanted, and each of the others kept up to date, for whichever service runs it.
+  assert.equal(usePolicy(path.join(root, 'apps/id'), { only: 'fairgarden.id' }).status, 0)
+  assert.equal(runs(root).bundle, 'fairgarden.id')
+  assert.equal(usePolicy(path.join(root, 'apps/members'), { minify: true }).status, 0)
+  assert.equal(runs(root, 'members').bundle, 'minified')
+  assert.deepEqual(runs(root, 'members').args.slice(-2), ['--minify', '--split'])
+  change(root, 'changed again')
+  usePolicy(path.join(root, 'apps/id'))
+  assert.deepEqual(runs(root).args.slice(-2), ['--minify', '--split'])
+  for (const name of ['policies.min.tar.br', 'policies.split/fairgarden.id.tar.br']) assert.deepEqual(bundleAt(at(root, name)).args, runs(root).args)
+
+  // One whose digest is of other rules is out of date, though the whole one is not.
+  writeFileSync(at(root, 'policies.min.tar.br.inputs'), 'other\n')
+  writeFileSync(at(root, 'policies.min.tar.br'), JSON.stringify({ bundle: 'old' }))
+  usePolicy(path.join(root, 'apps/id'), { minify: true })
+  assert.equal(runs(root).bundle, 'minified')
+
+  // Nor is what is shown other than what is run, where only the whole one is out of date.
+  writeFileSync(`${policy.built}.inputs`, 'other\n')
+  writeFileSync(policy.built, JSON.stringify({ bundle: 'old' }))
+  usePolicy(path.join(root, 'apps/id'), { minify: true })
+  assert.equal(shows(root).bundle, 'whole')
+})
+
+test('what it did not write beside a bundle stays', () => {
+  const root = distribution()
+  const policy = findPolicy(root)
+  write(root, { 'out/policies.min.tar.br': 'mine', 'out/policies.split/notes.txt': 'mine' })
+  assert.equal(buildPolicy(policy, root, path.join(root, 'out/policies.tar.gz')), 0)
+  assert.equal(readFileSync(path.join(root, 'out/policies.min.tar.br'), 'utf8'), 'mine')
+  assert.equal(existsSync(path.join(root, 'out/policies.split/notes.txt')), true)
+})
+
+test('a namespace the policy has no decisions in is refused, with those it has', () => {
+  const root = distribution()
+  for (const only of ['fairgarden.members', '../policies.min', '']) {
+    assert.throws(() => usePolicy(path.join(root, 'apps/id'), { only }), /has no decisions in .*\. It has some in fairgarden\.id, membership\.fairgarden\.org\.$/)
+  }
+  assert.equal(runs(root), undefined)
+})
+
+test('a fg-policy that cannot write smaller bundles says which can', () => {
+  const root = distribution()
+  const installed = (version) => write(root, { 'node_modules/@fairgarden/policy/package.json': { name: '@fairgarden/policy', version, type: 'module', bin: { 'fg-policy': 'cli.js' } } })
+  installed('0.1.0-alpha.4')
+  assert.throws(() => usePolicy(path.join(root, 'apps/id'), { minify: true }), /@fairgarden\/policy 0\.1\.0-alpha\.4 cannot write smaller bundles: update it to 0\.1\.0-alpha\.5/)
+  assert.equal(usePolicy(path.join(root, 'apps/id')).status, 0)
+  installed('0.1.0-alpha.5')
+  assert.equal(usePolicy(path.join(root, 'apps/id'), { minify: true }).status, 0)
+})
+
+test('the command takes each option where it means something', () => {
+  const root = distribution()
+  const run = (cwd, ...args) => {
+    const { status, stdout, stderr } = spawnSync(process.execPath, [path.resolve(import.meta.dirname, '../dist/cli.js'), 'policy', ...args], { cwd: path.join(root, cwd), encoding: 'utf8' })
+    return { status, stdout, stderr }
+  }
+  assert.equal(run('policies', 'build', '--split').status, 0)
+  assert.deepEqual(bundleAt(at(root, 'policies.tar.gz')).args.slice(-1), ['--split'])
+  assert.deepEqual(run('apps/id', 'use', '--only', 'fairgarden.id'), { status: 0, stdout: 'Using ../../policies/dist/policies.split/fairgarden.id.tar.br.\n', stderr: '' })
+  // Not built with the rest: built here, and said, as every service that wants it would.
+  const minified = run('apps/id', 'use', '--minify')
+  assert.equal(minified.stdout, 'Using ../../policies/dist/policies.min.tar.br.\n')
+  assert.match(minified.stderr, /built without this.*policies\/package\.json run `fg-dist policy build --minify`/)
+  for (const [args, said] of [
+    [['use', '--split'], /say which namespace it asks, with --only/],
+    [['build', '--only', 'fairgarden.id'], /--only is for policy use/],
+    [['use', '--only'], /--only needs a value/],
+    [['use', '--only', 'nowhere'], /no decisions in nowhere/],
+  ]) {
+    const refused = run('apps/id', ...args)
+    assert.equal(refused.status, 1)
+    assert.match(refused.stderr, said)
+  }
+})
+
 test("what it is built from is the layers' own files: never installed packages, and each folder once", () => {
   const root = distribution()
   const policy = findPolicy(root)
@@ -163,10 +291,10 @@ test("what it is built from is the layers' own files: never installed packages, 
 test('a service that leaves a distribution runs no copy from before', () => {
   const root = distribution()
   const project = path.join(root, 'apps/id')
-  usePolicy(project)
+  usePolicy(project, { minify: true })
   rmSync(path.join(root, 'policies/.manifest'))
   assert.deepEqual(usePolicy(project), { status: 0 })
-  assert.equal(existsSync(path.join(project, '.policy/policies.tar.gz')), false)
+  assert.equal(runs(root), undefined)
 })
 
 test('outside a distribution, a service is left to its built-in rules', () => {

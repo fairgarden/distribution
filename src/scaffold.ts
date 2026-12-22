@@ -13,10 +13,10 @@ const json = (value: unknown): string => `${JSON.stringify(value, null, 2)}\n`
 /** Versions the generated projects pin, kept beside the ones this package uses. */
 export const VERSIONS = {
   monolith: '^0.1.0-alpha.0',
-  // Provides `fg-dist`, which the release scripts and the publish workflow call.
-  distribution: '^0.1.0-alpha.0',
-  // Provides `fg-policy`, which `fg-dist policy` calls to build the organization's policy.
-  policy: '^0.1.0-alpha.0',
+  // Provides `fg-dist`, which the release scripts and the publish workflow call. The first with `policy --minify`.
+  distribution: '^0.1.0-alpha.13',
+  // Provides `fg-policy`, which `fg-dist policy` calls to build the organization's policy. The first with `--minify`.
+  policy: '^0.1.0-alpha.5',
   next: '^16.3.5',
   react: '^19.3.0',
   types: {
@@ -245,9 +245,9 @@ export const monolithRepo = (
     license: 'MIT',
     private: true,
     scripts: {
-      // Each takes a copy of the organization's policy to run, when there is one.
-      dev: 'fg-dist policy use && next dev -p 3000',
-      build: 'fg-dist policy use && next build',
+      // Each takes a copy of the organization's policy to run, when there is one: minified to decide, and whole to show.
+      dev: 'fg-dist policy use --minify && next dev -p 3000',
+      build: 'fg-dist policy use --minify && next build',
       // What every app it mounts needs set, before a build deploys it.
       'check-env': 'fg-dist env check --build',
       // Every app it mounts that has a database, each into its own.
@@ -482,7 +482,7 @@ const policiesFiles = (name: string, origin?: string): Files => ({
     license: 'MIT',
     private: true,
     type: 'module',
-    scripts: { build: 'fg-dist policy build', test: 'fg-dist policy test', lint: 'fg-dist policy lint' },
+    scripts: { build: 'fg-dist policy build --minify', test: 'fg-dist policy test', lint: 'fg-dist policy lint' },
     devDependencies: {
       '@fairgarden/distribution': VERSIONS.distribution,
       '@fairgarden/policy': VERSIONS.policy,

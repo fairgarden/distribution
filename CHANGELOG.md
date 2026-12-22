@@ -4,6 +4,10 @@
 
 - `pnpm dist upgrade --merge` moves main forward to the commit that was checked, so an upgrade adds no merge commit beside its own; before, a ruleset that allows squashes only refused it. Where main has moved on since, `pnpm dist upgrade` makes the pull request again from there ([#30](https://github.com/fairgarden/distribution/pull/30))
 - An organization another follows, in `distribution.follows`, is not taken for one of its modules: its readme has no row for it, its workspace no override, and nothing is bumped or written there ([#30](https://github.com/fairgarden/distribution/pull/30))
+- A service can run a smaller policy: `fg-dist policy build` takes `--minify` and `--split`, and `policy use` takes `--minify` or `--only <namespace>`, which puts that beside the whole policy, kept for showing. Needs `@fairgarden/policy` 0.1.0-alpha.5 ([#31](https://github.com/fairgarden/distribution/pull/31))
+- `init distribution` and `init monolith` write build scripts that pass `--minify`; an existing distribution adds it to the `build` in `policies/package.json`, and to the `dev` and `build` of each app that runs `fg-dist policy use` ([#31](https://github.com/fairgarden/distribution/pull/31))
+- The build of `policies/` is given which repository it is building, so that it can tell whether anybody can read the rules there. `pnpm dist policy setup` adds that to an existing distribution's `turbo.json` ([#31](https://github.com/fairgarden/distribution/pull/31))
+- `migrate --build` says when a deployment was made, and from which commit, in a file an app names in `fairgarden.deployed`: a build from turbo's cache cannot ([#31](https://github.com/fairgarden/distribution/pull/31))
 
 ## 0.1.0-alpha.12
 

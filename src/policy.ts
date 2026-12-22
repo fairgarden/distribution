@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import path from 'node:path'
+import semver from 'semver'
 import { packageDir } from './packages.ts'
 
 /**
@@ -24,8 +25,10 @@ import { packageDir } from './packages.ts'
 export const POLICIES = 'policies'
 /** Where the bundle is built, inside `policies/`. */
 export const BUILT = path.join('dist', 'policies.tar.gz')
-/** Where a service runs it from, inside the service; `@fairgarden/policy` looks there. */
+/** Where a service has it, inside the service; `@fairgarden/policy` looks there. The whole policy, which any opa reads. */
 export const USED = path.join('.policy', 'policies.tar.gz')
+/** Beside it, where the service runs a smaller bundle: that one, which decides, and leaves the whole one to be shown. */
+export const USED_MINIFIED = path.join('.policy', 'policies.min.tar.br')
 /** What marks a project as running the policy, in its build script. */
 const USES = 'fg-dist policy use'
 
@@ -129,13 +132,13 @@ export const findPolicy = (from: string): DistributionPolicy | undefined => {
   }
 }
 
-/** The `fg-policy` the distribution installed, from `from` or its root. */
-const fgPolicy = (policy: DistributionPolicy, from: string): string => {
+/** The `fg-policy` the distribution installed, from `from` or its root: where it is, and which version. */
+const fgPolicy = (policy: DistributionPolicy, from: string): { cli: string; version?: string } => {
   for (const base of [from, policy.dir, policy.root]) {
     const dir = packageDir(base, '@fairgarden/policy')
     if (!dir) continue
-    const { bin } = readJson<{ bin: Record<string, string> }>(path.join(dir, 'package.json'))
-    return path.join(dir, bin['fg-policy'])
+    const { bin, version } = readJson<{ bin: Record<string, string>; version?: string }>(path.join(dir, 'package.json'))
+    return { cli: path.join(dir, bin['fg-policy']), version }
   }
   throw new Error('@fairgarden/policy is not installed here; add it to policies/package.json.')
 }
@@ -151,7 +154,7 @@ const layerArgs = (policy: DistributionPolicy) => {
 }
 
 const run = (policy: DistributionPolicy, from: string, args: string[]) => {
-  const result = spawnSync(process.execPath, [fgPolicy(policy, from), ...args], { cwd: policy.root, stdio: 'inherit' })
+  const result = spawnSync(process.execPath, [fgPolicy(policy, from).cli, ...args], { cwd: policy.root, stdio: 'inherit' })
   if (result.error) throw result.error
   return result.status ?? 1
 }
@@ -207,11 +210,49 @@ export const inputsDigest = (policy: DistributionPolicy): string => {
   return hash.digest('hex')
 }
 
-/** Beside the bundle: the digest of what it was built from. */
+/**
+ * What `fg-policy` can write beside the whole bundle, for a service to run:
+ * all of it without what is only for people to read, and each namespace's
+ * decisions by themselves. Both are compressed as only the services read.
+ */
+export interface SmallerBundles {
+  minify?: boolean
+  split?: boolean
+}
+
+const ARCHIVE = '.tar.gz'
+const MINIFIED_ARCHIVE = '.tar.br'
+/** Where `fg-policy` writes each, beside a bundle at `built`: `policies.min.tar.br`, and a folder, `policies.split`. */
+const beside = (built: string) => {
+  const name = built.endsWith(ARCHIVE) ? built.slice(0, -ARCHIVE.length) : built
+  return { minify: `${name}.min${MINIFIED_ARCHIVE}`, split: `${name}.split` }
+}
+
+/** The first `fg-policy` that writes them. */
+const WRITES_SMALLER = '0.1.0-alpha.5'
+
+/**
+ * Beside each thing built, the whole bundle and each smaller one: the digest
+ * of what it was built from. Each has its own, as a later build may write one
+ * and not another, which is then out of date.
+ */
 const inputsFile = (built: string) => `${built}.inputs`
 
-/** Build the bundle, named after the distribution's version. */
-export const buildPolicy = (policy: DistributionPolicy, from = policy.root, out = policy.built): number => {
+const isBuiltFrom = (built: string, digest: string) =>
+  existsSync(built) && existsSync(inputsFile(built)) && readFileSync(inputsFile(built), 'utf8').trim() === digest
+
+/**
+ * Build the bundle, named after the distribution's version; and beside it,
+ * the smaller ones asked for. One an earlier build wrote there, and this does
+ * not, is taken away, as it may hold rules since changed.
+ */
+export const buildPolicy = (policy: DistributionPolicy, from = policy.root, out = policy.built, smaller: SmallerBundles = {}): number => {
+  if (smaller.minify || smaller.split) {
+    const { version } = fgPolicy(policy, from)
+    if (version && semver.valid(version) && semver.lt(version, WRITES_SMALLER)) {
+      throw new Error(`@fairgarden/policy ${version} cannot write smaller bundles: update it to ${WRITES_SMALLER} or later.`)
+    }
+  }
   const digest = inputsDigest(policy)
   const status = run(policy, from, [
     'build',
@@ -219,8 +260,21 @@ export const buildPolicy = (policy: DistributionPolicy, from = policy.root, out 
     ...(policy.version ? ['--release', policy.version] : []),
     '--out',
     out,
+    ...(smaller.minify ? ['--minify'] : []),
+    ...(smaller.split ? ['--split'] : []),
   ])
-  if (status === 0) writeFileSync(inputsFile(out), `${digest}\n`)
+  if (status !== 0) return status
+  writeFileSync(inputsFile(out), `${digest}\n`)
+  const written = beside(out)
+  for (const kind of ['minify', 'split'] as const) {
+    const at = written[kind]
+    if (smaller[kind]) writeFileSync(inputsFile(at), `${digest}\n`)
+    // Only what says a build here wrote it.
+    else if (existsSync(inputsFile(at))) {
+      rmSync(at, { recursive: true, force: true })
+      rmSync(inputsFile(at))
+    }
+  }
   return status
 }
 
@@ -410,31 +464,66 @@ export const setupRegalRules = (policy: DistributionPolicy, { check = false } = 
   return differ
 }
 
+/** Which bundle a service runs, where not the whole one: it has that beside it, to show. */
+export interface UsedBundle {
+  /** The whole policy, minified. */
+  minify?: boolean
+  /** One namespace's decisions, by its name: a standard's domain, as `membership.fairgarden.org`, or a service's package, as `fairgarden.members`. */
+  only?: string
+}
+
 /**
  * Put the distribution's policy beside the service in `project`, for it to
  * run: the bundle turbo already built, or one built now if there is none, or
- * it was built from anything other than the rules as they are. Outside a
+ * it was built from anything other than the rules as they are. The whole
+ * policy always, for whoever asks to see it; and beside it, the smaller
+ * bundle the service runs, where it was told to run one. Outside a
  * distribution, nothing — and no copy left from before: the service's
  * built-in rules decide.
  */
-export const usePolicy = (project: string): { policy?: DistributionPolicy; status: number } => {
+export const usePolicy = (project: string, { minify = false, only }: UsedBundle = {}): { policy?: DistributionPolicy; status: number; bundle?: string } => {
   const used = path.join(project, USED)
+  const usedMinified = path.join(project, USED_MINIFIED)
   const policy = findPolicy(project)
   if (!policy) {
-    rmSync(used, { force: true })
+    for (const file of [used, usedMinified]) rmSync(file, { force: true })
     return { status: 0 }
   }
-  const built = existsSync(inputsFile(policy.built)) ? readFileSync(inputsFile(policy.built), 'utf8').trim() : undefined
-  if (!existsSync(policy.built) || built !== inputsDigest(policy)) {
-    const status = buildPolicy(policy, project)
+  const smaller = beside(policy.built)
+  const digest = inputsDigest(policy)
+  const wanted = only !== undefined ? smaller.split : minify ? smaller.minify : policy.built
+  if (!isBuiltFrom(policy.built, digest) || !isBuiltFrom(wanted, digest)) {
+    // The policy's own build ran, and was not asked for this: each service that wants it would build it again.
+    if (wanted !== policy.built && isBuiltFrom(policy.built, digest)) {
+      process.stderr.write(
+        `The policy was built without this, so it is built again here. Have the build script in ${POLICIES}/package.json run \`fg-dist policy build ${only !== undefined ? '--split' : '--minify'}\`, to build it once.\n`
+      )
+    }
+    // Whatever else is there stays, up to date: another service may run it.
+    const status = buildPolicy(policy, project, policy.built, {
+      minify: (minify && only === undefined) || existsSync(smaller.minify),
+      split: only !== undefined || existsSync(smaller.split),
+    })
     if (status !== 0) return { policy, status }
+  }
+  let bundle = wanted
+  if (only !== undefined) {
+    const names = readdirSync(smaller.split).filter((file) => file.endsWith(MINIFIED_ARCHIVE)).map((file) => file.slice(0, -MINIFIED_ARCHIVE.length)).sort()
+    if (!names.includes(only)) throw new Error(`The policy has no decisions in ${only}. It has some in ${names.join(', ') || 'no namespace'}.`)
+    bundle = path.join(smaller.split, `${only}${MINIFIED_ARCHIVE}`)
   }
   mkdirSync(path.dirname(used), { recursive: true })
   // Whole or not at all, for a server reading it meanwhile.
-  const partial = `${used}.${process.pid}.partial`
-  copyFileSync(policy.built, partial)
-  renameSync(partial, used)
-  return { policy, status: 0 }
+  const put = (from: string, to: string) => {
+    const partial = `${to}.${process.pid}.partial`
+    copyFileSync(from, partial)
+    renameSync(partial, to)
+  }
+  put(policy.built, used)
+  if (bundle !== policy.built) put(bundle, usedMinified)
+  // One from before would go on deciding, whatever the whole one says now.
+  else rmSync(usedMinified, { force: true })
+  return { policy, status: 0, bundle }
 }
 
 type TurboTask = { dependsOn?: string[]; inputs?: string[]; outputs?: string[]; [key: string]: unknown }
@@ -477,7 +566,8 @@ export const turboTasks = (
   // Not hashed: which opa compiles it changes nothing, and the commit is only
   // where a revision was first built — the same rules are the same revision.
   // A signing key is hashed, so adding one does not bring back an unsigned build.
-  const passThroughEnv = ['OPA', 'VERCEL_GIT_COMMIT_SHA', 'GITHUB_SHA']
+  // Which repository is built, and so whether anybody can read it there, as well as which commit.
+  const passThroughEnv = ['OPA', 'VERCEL_GIT_COMMIT_SHA', 'VERCEL_GIT_PROVIDER', 'VERCEL_GIT_REPO_OWNER', 'VERCEL_GIT_REPO_SLUG', 'GITHUB_SHA']
   const tasks: Record<string, TurboTask> = {
     [`${name}#build`]: { dependsOn: ['^build'], inputs, outputs: ['dist/**'], env: ['FG_POLICY_SIGNING_KEY'], passThroughEnv },
     [`${name}#test`]: { dependsOn: ['^build'], inputs, passThroughEnv: ['OPA'] },
