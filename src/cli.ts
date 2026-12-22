@@ -59,7 +59,7 @@ import {
 import { describeViolations, inspectExtends } from './extends.ts'
 import { contribute, forkModule, integrate, unforkModule } from './forks.ts'
 import { inherit } from './inherit.ts'
-import { mergeUpgrade, nameOf, upgrade } from './upgrade.ts'
+import { leftOpen, mergeUpgrade, nameOf, upgrade } from './upgrade.ts'
 import {
   bumpEntry,
   checkChangelog,
@@ -152,7 +152,7 @@ Options:
   --direct             Commit on main where this runs and push it, no pull request (next-version, upgrade)
   --merge              Move main forward to the upgrade's pull request, once its checks pass (upgrade)
   --no-fetch           Use the refs already fetched (sync, bump)
-  --dry-run            Report what would change without changing it
+  --dry-run            Report what would change without changing it; refused by a command that cannot
   --check              Verify instead of writing (readme, release, overrides)
                        --dry-run does the same for workflows, readme and overrides
   --name <name>        Package name for "init", mount name for add-module
@@ -388,6 +388,54 @@ const parseArgs = (argv: string[]): Args => {
   return args
 }
 
+/**
+ * Where --dry-run can be given: the commands that have one, and those that
+ * change nothing as it is. Any other refuses it, as passed over, it would do
+ * for real what was only to be rehearsed. A new command refuses it too, until
+ * it is added here, with a test that it writes nothing.
+ */
+const DRY_RUNS: ReadonlySet<string> = new Set([
+  'bump',
+  'canary',
+  'changelog check',
+  'changelog notes',
+  'check',
+  'contribute',
+  'env',
+  'env check',
+  'env operator-token',
+  'env preview-migrations',
+  'env rotate',
+  'env setup',
+  'env workflow',
+  'inherit',
+  'migrate --status',
+  'next-version',
+  'overrides',
+  'policy lint',
+  'policy setup',
+  'policy test',
+  'prerelease',
+  'readme',
+  'release',
+  'sync',
+  'upgrade',
+  'use-https',
+  'verify',
+  'workflows',
+])
+
+const refuseDryRun = ({ command = '', names, status }: Args): void => {
+  const [action] = names
+  const asked =
+    ['changelog', 'env', 'policy'].includes(command) && action ? `${command} ${action}` : command === 'migrate' && status ? 'migrate --status' : command
+  if (DRY_RUNS.has(asked)) return
+  throw new Error(
+    `${asked} has no dry run, so nothing was done. Leave out --dry-run to do it.` +
+      (command === 'migrate' ? '\n`migrate --status` says what has run and what is pending, and changes nothing.' : '')
+  )
+}
+
 /** One line per module, aligned, saying what is available. */
 /**
  * Where a fork could go back to upstream, when upstream has taken what it
@@ -500,6 +548,8 @@ const main = async (): Promise<number> => {
     process.stdout.write(USAGE)
     return args.command ? 0 : 1
   }
+
+  if (args.dryRun) refuseDryRun(args)
 
   if (args.command === 'init') {
     const [kind, where] = args.names
@@ -703,7 +753,7 @@ const main = async (): Promise<number> => {
     }
 
     process.stdout.write(
-      `\nUpdated:\n${changed
+      `\n${args.dryRun ? 'Would update' : 'Updated'}:\n${changed
         .map((update) => `  ${path.relative(root, update.file)}`)
         .join('\n')}\n`
     )
@@ -721,6 +771,10 @@ const main = async (): Promise<number> => {
         return 0
       }
       process.stdout.write(`${update.files.join(', ')}\n`)
+      if (args.dryRun) {
+        process.stdout.write('\nThese would be written. Nothing changed.\n')
+        return 0
+      }
       if (update.unprivated) {
         process.stdout.write('\nTook "private": true off package.json — a private package cannot publish.\n')
       }
@@ -893,7 +947,7 @@ const main = async (): Promise<number> => {
     if (!root) throw new Error(`${args.cwd} is not inside a git repository.`)
     const releasable = await checkReleasable(root)
     // A distribution records what it ships in what it publishes.
-    if (isDistribution(root)) await stampModules(root, { version: releasable.version })
+    if (isDistribution(root) && !args.dryRun) await stampModules(root, { version: releasable.version })
     await reportRelease(releasable)
     process.stdout.write(
       `${releasable.name}@${releasable.version} is not on npm; ready to release as ` +
@@ -1098,20 +1152,22 @@ const main = async (): Promise<number> => {
     if (action === 'test') return testPolicy(policy, args.cwd)
     if (action === 'lint') return lintPolicy(policy, args.cwd)
     if (action === 'setup') {
-      const differ = setupTurbo(policy, { check: args.check })
-      const regal = setupRegal(policy, { check: args.check })
+      const check = args.check || args.dryRun
+      const wrote = args.dryRun ? 'Would write' : 'Wrote'
+      const differ = setupTurbo(policy, { check })
+      const regal = setupRegal(policy, { check })
       if (differ.length === 0) process.stdout.write('turbo.json builds the policy once, before each service that uses it.\n')
       else {
         process.stdout.write(
-          `${args.check ? 'turbo.json is missing' : 'Wrote'} ${differ.join(', ')}${args.check ? '; run pnpm dist policy setup.' : ' into turbo.json.'}\n`
+          `${args.check ? 'turbo.json is missing' : wrote} ${differ.join(', ')}${args.check ? '; run pnpm dist policy setup.' : ' into turbo.json.'}\n`
         )
       }
-      if (regal) process.stdout.write(args.check ? `There is no ${REGAL_CONFIG}; run pnpm dist policy setup.\n` : `Wrote ${REGAL_CONFIG}, for Regal.\n`)
-      const markdownlint = setupMarkdownlint(policy, { check: args.check })
-      if (markdownlint) process.stdout.write(args.check ? `There is no ${MARKDOWNLINT_CONFIG}; run pnpm dist policy setup.\n` : `Wrote ${MARKDOWNLINT_CONFIG}, for markdownlint.\n`)
-      const rules = setupRegalRules(policy, { check: args.check })
+      if (regal) process.stdout.write(args.check ? `There is no ${REGAL_CONFIG}; run pnpm dist policy setup.\n` : `${wrote} ${REGAL_CONFIG}, for Regal.\n`)
+      const markdownlint = setupMarkdownlint(policy, { check })
+      if (markdownlint) process.stdout.write(args.check ? `There is no ${MARKDOWNLINT_CONFIG}; run pnpm dist policy setup.\n` : `${wrote} ${MARKDOWNLINT_CONFIG}, for markdownlint.\n`)
+      const rules = setupRegalRules(policy, { check })
       if (rules.length > 0) {
-        process.stdout.write(`${args.check ? 'The modules’ Regal rules differ' : 'Wrote the modules’ Regal rules'}: ${rules.join(', ')}${args.check ? '; run pnpm dist policy setup.' : '.'}\n`)
+        process.stdout.write(`${args.check ? 'The modules’ Regal rules differ' : `${wrote} the modules’ Regal rules`}: ${rules.join(', ')}${args.check ? '; run pnpm dist policy setup.' : '.'}\n`)
       }
       return args.check && (differ.length > 0 || regal || markdownlint || rules.length > 0) ? 1 : 0
     }
@@ -1736,9 +1792,10 @@ const main = async (): Promise<number> => {
       return 1
     }
     const { root, modules } = modulesFor(args.cwd, [name])
-    const result = contribute(root, modules[0], { push: args.push, base: args.base })
+    const push = args.push && !args.dryRun
+    const result = contribute(root, modules[0], { push, base: args.base })
 
-    if (!args.push) {
+    if (!push) {
       process.stdout.write(
         `Would push ${result.branch} and open a pull request into ${describeRemote(result.repository)} ${result.base}.\n`
       )
@@ -1790,6 +1847,32 @@ const main = async (): Promise<number> => {
   if (args.command === 'upgrade') {
     const root = repositoryRoot(args.cwd)
     if (!root) throw new Error(`${args.cwd} is not inside a git repository.`)
+    if (args.merge && args.dryRun) {
+      // Said first, as it is so whatever the checks go on to find.
+      const left = leftOpen(root)
+      if (left.length > 0) {
+        process.stdout.write(
+          'An earlier run was cut short, and these rulesets still let past whoever ran it. A dry run leaves them so; ' +
+            '`pnpm dist upgrade --merge` puts them back before anything else:\n' +
+            `${left.map(({ name, url }) => `  “${name}”: ${url}`).join('\n')}\n\n`
+        )
+      }
+      const { repository, number, tag, base, branch, head, draft, past, deletes } = mergeUpgrade(root, { url: args.url, dryRun: true })
+      const rulesets = `the ruleset${past.length > 1 ? 's' : ''} ${past.map((name) => `“${name}”`).join(', ')}`
+      const steps = [
+        ...(past.length > 0 ? [`let you, an admin, past ${rulesets}, for this one push`] : []),
+        ...(draft ? [`mark #${number} ready, as it is a draft`] : []),
+        `push ${head.slice(0, 7)} to ${base}, which merges #${number}${deletes ? `; GitHub then deletes ${branch}` : ''}`,
+        ...(past.length > 0 ? [`put ${rulesets} back as ${past.length > 1 ? 'they were' : 'it was'}`] : []),
+      ]
+      process.stdout.write(
+        `#${number} takes ${base} of ${repository} to ${tag}. Every check on it has passed, and ${base} can move forward to it.\n` +
+          (past.length > 0 ? '' : `No ruleset keeps you from pushing to ${base}, so none would be changed.\n`) +
+          `\nThis would:\n${steps.map((step) => `  - ${step}`).join('\n')}\n` +
+          '\nNothing changed. Drop --dry-run to do it.\n'
+      )
+      return 0
+    }
     if (args.merge) {
       const { repository, number, tag, base, repaired } = mergeUpgrade(root, { url: args.url })
       process.stdout.write(
@@ -1887,7 +1970,7 @@ const envCommand = async (args: Args): Promise<number> => {
   // The build's own check: what this deployment is about to run with.
   if (action === 'check' && args.build) {
     // The first step of a deployment, whatever it goes on to check.
-    startDeployment(args.cwd)
+    if (!args.dryRun) startDeployment(args.cwd)
     const gate = process.env.FG_ENV_CHECK
     if (gate === 'skip') {
       process.stdout.write('Not checking the environment: FG_ENV_CHECK is skip.\n')

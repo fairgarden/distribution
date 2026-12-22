@@ -371,6 +371,32 @@ const setBypass = (root: string, repository: string, ruleset: Ruleset, actors: r
 /** Kept while the settings are changed, so that a run that was cut short is put right by the next. */
 const openedFile = (root: string): string => path.resolve(root, run(root, ['rev-parse', '--git-path', 'fg-dist-upgrade.json']))
 
+/** What a run that was cut short had open, where there was one. */
+const cutShort = (root: string): Opened | undefined => {
+  const file = openedFile(root)
+  return existsSync(file) ? (JSON.parse(readFileSync(file, 'utf8')) as Opened) : undefined
+}
+
+const settingsOf = (repository: string, { id }: Ruleset): string => `https://github.com/${repository}/settings/rules/${id}`
+
+/**
+ * The rulesets a run that was cut short still lets somebody past, and where to
+ * see each. For a dry run, which says so and leaves them; any other puts them
+ * back before it does anything else.
+ */
+export const leftOpen = (root: string): { name: string; url: string }[] => {
+  const before = cutShort(root)
+  if (!before) return []
+  const { repository, rulesets } = before
+  return rulesets
+    .filter((ruleset) => {
+      const now = asked<Ruleset>(root, ['api', `repos/${repository}/rulesets/${ruleset.id}`])
+      // Not shown to whoever may not change it, who cannot tell that it is as it was.
+      return now.bypass_actors === undefined || JSON.stringify(bypassesOf(now)) !== JSON.stringify(bypassesOf(ruleset))
+    })
+    .map((ruleset) => ({ name: ruleset.name, url: settingsOf(repository, ruleset) }))
+}
+
 /** Every setting back as it was: each is tried, whatever becomes of the others. */
 const close = (root: string, opened: Opened): void => {
   const { repository, rulesets } = opened
@@ -385,19 +411,22 @@ const close = (root: string, opened: Opened): void => {
       }
     }
   }
-  for (const ruleset of rulesets) back(`the bypass list of the ruleset “${ruleset.name}”: https://github.com/${repository}/settings/rules/${ruleset.id}`, () => setBypass(root, repository, ruleset, ruleset.bypass_actors ?? []))
+  for (const ruleset of rulesets) back(`the bypass list of the ruleset “${ruleset.name}”: ${settingsOf(repository, ruleset)}`, () => setBypass(root, repository, ruleset, ruleset.bypass_actors ?? []))
   if (failed.length > 0) throw new Error(`Could not put these settings of ${repository} back. Run this again, or change them there:\n${failed.map((each) => `  - ${each}`).join('\n')}`)
   rmSync(openedFile(root), { force: true })
 }
 
-/** The rulesets on `base` that whoever runs this may not push past. */
-const inTheWay = (root: string, repository: string, base: string): Opened => {
+/**
+ * The rulesets on `base` that whoever runs this may not push past, but for
+ * what a run that was cut short, `before`, has left them able to.
+ */
+const inTheWay = (root: string, repository: string, base: string, before?: Opened): Opened => {
   const rules = asked<{ ruleset_id: number; ruleset_source_type?: string; ruleset_source?: string }[]>(root, ['api', `repos/${repository}/rules/branches/${base}`])
   const theirs = rules.find(({ ruleset_source_type: source }) => source !== undefined && source !== 'Repository')
   if (theirs) throw new Error(`A ruleset of ${theirs.ruleset_source} holds for ${base} here, and it is not this repository's to change.`)
   const rulesets = [...new Set(rules.map(({ ruleset_id: id }) => id))]
     .map((id) => asked<Ruleset>(root, ['api', `repos/${repository}/rulesets/${id}`]))
-    .filter(({ current_user_can_bypass: can }) => can !== 'always')
+    .filter(({ id, current_user_can_bypass: can }) => can !== 'always' || before?.rulesets.some((ruleset) => ruleset.id === id))
   if (rulesets.length > 0 && !asked<{ permissions?: { admin?: boolean } }>(root, ['api', `repos/${repository}`]).permissions?.admin) {
     throw new Error(`Only an admin of ${repository} can merge an upgrade: whoever gh is signed in as is not one.`)
   }
@@ -433,8 +462,17 @@ export interface Merged {
   number: number
   tag: string
   base: string
+  /** The branch it was made on, and the commit of it that was checked, which `base` moves to. */
+  branch: string
+  head: string
+  /** It was a draft, and is marked ready first. */
+  draft: boolean
+  /** The rulesets whoever runs it is let past, for that one push. */
+  past: string[]
   /** Settings a run that was cut short had left changed, and this one put back. */
   repaired: boolean
+  /** Whether GitHub then deletes the branch, as the repository is set to. Asked on a dry run only. */
+  deletes?: boolean
 }
 
 /**
@@ -443,14 +481,17 @@ export interface Merged {
  * check passed on it as it is now, and only from where `base` is. Whoever runs
  * it is let past the rules on `base` for that one push, and no longer, whether
  * or not it went through. GitHub sees the pull request as merged by itself.
+ *
+ * A dry run makes all the same checks, and stops there: it answers what would
+ * be done, and what a run that was cut short left open is left so (`leftOpen`
+ * says what). It fetches, as the checks need what is there now.
  */
-export const mergeUpgrade = (root: string, { url }: Pick<UpgradeOptions, 'url'> = {}): Merged => {
+export const mergeUpgrade = (root: string, { url, dryRun = false }: Pick<UpgradeOptions, 'url' | 'dryRun'> = {}): Merged => {
   const origin = originOf(root)
   const repository = githubRepo(origin)
   if (!repository) throw new Error(`${describeRemote(origin)} is not on GitHub, so there is no pull request to merge.`)
-  const file = openedFile(root)
-  const repaired = existsSync(file)
-  if (repaired) close(root, JSON.parse(readFileSync(file, 'utf8')) as Opened)
+  const before = cutShort(root)
+  if (before && !dryRun) close(root, before)
 
   const base = defaultBranchOf(root)
   const fields = 'number,headRefName,headRefOid,isDraft,isCrossRepository,statusCheckRollup'
@@ -476,13 +517,16 @@ export const mergeUpgrade = (root: string, { url }: Pick<UpgradeOptions, 'url'> 
   fetchFrom(root, [toHttps(origin), origin], [`+refs/heads/${base}:refs/remotes/origin/${base}`])
   if (!has(root, `origin/${base}`, head)) throw new Error(`${base} has moved on since #${number} was made. \`pnpm dist upgrade\` makes it again from there, and its checks run again. Nothing was merged.`)
 
-  const opened = inTheWay(root, repository, base)
+  const opened = inTheWay(root, repository, base, dryRun ? before : undefined)
+  const merged: Merged = { repository, number, tag, base, branch, head, draft: found.isDraft, past: opened.rulesets.map(({ name }) => name), repaired: before !== undefined && !dryRun }
+  if (dryRun) return { ...merged, deletes: asked<{ delete_branch_on_merge?: boolean }>(root, ['api', `repos/${repository}`]).delete_branch_on_merge === true }
+
   // Whatever interrupts it, what was changed is put back first.
   const hold = () => {}
   process.on('SIGINT', hold)
   process.on('SIGTERM', hold)
   try {
-    writeFileSync(file, JSON.stringify(opened))
+    writeFileSync(openedFile(root), JSON.stringify(opened))
     if (opened.rulesets.length > 0) {
       const me: Actor = { actor_id: asked<{ id: number }>(root, ['api', 'user']).id, actor_type: 'User', bypass_mode: 'always' }
       for (const ruleset of opened.rulesets) setBypass(root, repository, ruleset, [...(ruleset.bypass_actors ?? []), me])
@@ -511,5 +555,5 @@ export const mergeUpgrade = (root: string, { url }: Pick<UpgradeOptions, 'url'> 
   }
   fetchFrom(root, [toHttps(origin), origin], [`+refs/heads/${base}:refs/remotes/origin/${base}`])
   if (!has(root, head, `origin/${base}`)) throw new Error(`${base} is not at #${number}, though the push went through. Look at ${repository} before running this again.`)
-  return { repository, number, tag, base, repaired }
+  return merged
 }

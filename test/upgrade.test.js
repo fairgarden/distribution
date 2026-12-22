@@ -407,6 +407,117 @@ test('a run that was cut short is put right by the next', (t) => {
   asBefore()
 })
 
+/*
+ * Rehearsing that. Through the command, as it was the command that passed
+ * --dry-run over, and merged.
+ */
+
+const rehearse = (fork) => spawnSync('node', [fileURLToPath(new URL('../dist/cli.js', import.meta.url)), 'upgrade', '--merge', '--dry-run'], { cwd: fork, encoding: 'utf8' })
+
+/** All that merging an upgrade changes, and more: what GitHub has and was asked, every branch there and here, and what is kept between runs. */
+const everything = ({ origin, fork, github }) => {
+  const kept = path.join(fork, '.git/fg-dist-upgrade.json')
+  return {
+    github: github(),
+    there: git(origin, 'for-each-ref'),
+    here: git(fork, 'for-each-ref', 'refs/heads', 'refs/tags'),
+    on: git(fork, 'symbolic-ref', 'HEAD'),
+    status: git(fork, 'status', '--porcelain'),
+    kept: existsSync(kept) ? readFileSync(kept, 'utf8') : undefined,
+  }
+}
+
+test('a dry run of merging it says what it would do, and does none of it', (t) => {
+  const made = opened(t)
+  const before = everything(made)
+  const { status, stdout, stderr } = rehearse(made.fork)
+  assert.deepEqual([status, stderr], [0, ''])
+  assert.equal(
+    stdout,
+    `#12 takes main of acme/org to v26.09.01-alpha.1. Every check on it has passed, and main can move forward to it.
+
+This would:
+  - let you, an admin, past the ruleset “Main”, for this one push
+  - mark #12 ready, as it is a draft
+  - push ${git(made.origin, 'rev-parse', '--short=7', made.result.branch)} to main, which merges #12; GitHub then deletes upgrade/v26.09.01-alpha.1
+  - put the ruleset “Main” back as it was
+
+Nothing changed. Drop --dry-run to do it.
+`
+  )
+  assert.deepEqual(everything(made), before)
+  made.untouched()
+  // And what it said it would do is what is done, without it.
+  mergeUpgrade(made.fork)
+  assert.deepEqual(made.github().log, ['bypass ["User 77 always"]', 'ready', 'pushed', 'bypass []'])
+})
+
+test('a dry run says when no ruleset is in the way', (t) => {
+  const made = opened(t, (state) => {
+    state.ruleset.bypass_actors = [{ actor_id: 77, actor_type: 'User', bypass_mode: 'always' }]
+    state.pulls[0].isDraft = false
+  })
+  const before = everything(made)
+  const { status, stdout } = rehearse(made.fork)
+  assert.equal(status, 0)
+  assert.match(stdout, /No ruleset keeps you from pushing to main, so none would be changed\.\n\nThis would:\n {2}- push \w{7} to main, which merges #12; .*\n\nNothing changed/)
+  assert.deepEqual(everything(made), before)
+})
+
+test('a dry run is refused wherever merging it is, and changes nothing then either', (t) => {
+  for (const [change, says] of [
+    [(state) => { state.pulls[0].headRefName = 'main' }, /no upgrade to merge/],
+    [(state) => { state.pulls[0].statusCheckRollup = [...PASSED, { name: 'Verify', status: 'COMPLETED', conclusion: 'FAILURE' }] }, /checks failed on #12.*\n {2}Verify/],
+    [(state) => { state.pulls[0].statusCheckRollup = [...PASSED, { name: 'Verify', status: 'IN_PROGRESS', conclusion: '' }] }, /still running on #12.*\n {2}Verify/],
+    [(state, { base, origin }) => others(base, origin, { more: 'ours\n' }), /main has moved on since #12 was made/],
+    [(state) => { state.admin = false }, /Only an admin/],
+  ]) {
+    const made = opened(t, change)
+    const before = everything(made)
+    const { status, stdout, stderr } = rehearse(made.fork)
+    assert.deepEqual([status, stdout], [1, ''])
+    assert.match(stderr, says)
+    assert.deepEqual(everything(made), before)
+  }
+})
+
+test('a dry run says what a run that was cut short left open, and leaves it', (t) => {
+  const interrupted = (state, { fork }) => {
+    writeFileSync(path.join(fork, '.git/fg-dist-upgrade.json'), JSON.stringify({ repository: 'acme/org', rulesets: [structuredClone(state.ruleset)] }))
+    state.ruleset.bypass_actors = [{ actor_id: 77, actor_type: 'User', bypass_mode: 'always' }]
+  }
+  const says = /^An earlier run was cut short, and these rulesets still let past whoever ran it\. A dry run leaves them so; .*\n {2}“Main”: https:\/\/github\.com\/acme\/org\/settings\/rules\/9\n/
+  const before_ = opened(t, interrupted)
+  const before = everything(before_)
+  const { status, stdout } = rehearse(before_.fork)
+  assert.equal(status, 0)
+  assert.match(stdout, says)
+  // Once put back it is in the way again, whatever GitHub says of it now.
+  assert.match(stdout, /let you, an admin, past the ruleset “Main”/)
+  assert.deepEqual(everything(before_), before)
+
+  // Cut short once it had pushed: there is nothing left to merge, and that is no reason to say nothing.
+  const after = opened(t, (state, made) => {
+    interrupted(state, made)
+    git(made.origin, 'update-ref', 'refs/heads/main', state.pulls[0].headRefName)
+  })
+  const left = everything(after)
+  const said = rehearse(after.fork)
+  assert.equal(said.status, 1)
+  assert.match(said.stdout, says)
+  assert.match(said.stderr, /no upgrade to merge/)
+  assert.deepEqual(everything(after), left)
+
+  // Cut short before it had changed anything: nothing is open.
+  const nothing = opened(t, (state, made) => {
+    interrupted(state, made)
+    state.ruleset.bypass_actors = []
+  })
+  const unchanged = everything(nothing)
+  assert.doesNotMatch(rehearse(nothing.fork).stdout, /cut short/)
+  assert.deepEqual(everything(nothing), unchanged)
+})
+
 test('a check counts by its latest run, and the one that is there to fail never does', () => {
   const run = (name, conclusion, startedAt) => ({ name, status: 'COMPLETED', conclusion, startedAt })
   assert.deepEqual(unpassed([run('a', 'FAILURE', '2026-01-01T00:00:00Z'), run('a', 'SUCCESS', '2026-01-02T00:00:00Z'), run(UPGRADE_CHECK, 'FAILURE', '')]), { failed: [], pending: [] })
