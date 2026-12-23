@@ -1,5 +1,7 @@
 # Changelog
 
+## 0.1.0-alpha.16
+
 ## 0.1.0-alpha.15
 
 - `pnpm dist upgrade` takes along the pin of an organization the fork follows, in `distribution.follows`, in a commit of its own. It stops where that one is not on the release yet, so that it is upgraded first, and where its policies changed besides, it leaves the pin and lists what changed, for a pull request of its own ([#36](https://github.com/fairgarden/distribution/pull/36))
